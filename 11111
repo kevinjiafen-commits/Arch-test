@@ -1,0 +1,3918 @@
+--!nocheck
+--!nolint
+-- ============================================================
+--  RIVALS · Arch Script UI 保留版（只有 counter 功能）
+--  - 窗口 / 字体 / 配色 / tabbox / toggle / dropdown / keybind
+--    均按原脚本 Arch 菜单样式复刻
+--  - 原脚本的其余功能（silent aim / aimbot / triggerbot /
+--    weapons / ragebot / priority / ESP / spoof / weather 等）
+--    全部移除
+-- ============================================================
+
+local __ANTIBRAIN_MODULES = { cache = {} }
+
+local function define(name, impl)
+    __ANTIBRAIN_MODULES[name] = function()
+        local v = __ANTIBRAIN_MODULES.cache[name]
+
+        if not v then
+            v = { c = impl() }
+            __ANTIBRAIN_MODULES.cache[name] = v
+        end
+
+        return v.c
+    end
+end
+
+-- ============================================================
+-- a: Failure
+-- ============================================================
+define('a', function()
+    local Failure = {}
+
+    Failure.traceback = function(problem)
+        local ok, text = pcall(tostring, problem)
+
+        return debug.traceback((ok and {text} or {
+            'An unprintable error was raised',
+        })[1], 2)
+    end
+    Failure.capture = function(callback, ...)
+        local ok, message = xpcall(callback, Failure.traceback, ...)
+
+        return (ok and {nil} or {message})[1]
+    end
+
+    function Failure.summary(failure)
+        return failure:split('\n')[1]
+    end
+
+    return table.freeze(Failure)
+end)
+
+-- ============================================================
+-- b / d / f / g: 空占位模块
+-- ============================================================
+define('b', function()
+    return table.freeze({})
+end)
+
+define('d', function()
+    return table.freeze({})
+end)
+
+define('f', function()
+    return table.freeze({})
+end)
+
+define('g', function()
+    __ANTIBRAIN_MODULES.b()
+    __ANTIBRAIN_MODULES.d()
+    __ANTIBRAIN_MODULES.f()
+    __ANTIBRAIN_MODULES.c()
+
+    return table.freeze({})
+end)
+
+-- ============================================================
+-- c: Scope（生命周期 / 清理作用域）
+-- ============================================================
+define('c', function()
+    local Failure = __ANTIBRAIN_MODULES.a()
+    local REPORTS_PER_CONNECTION = 5
+    local HIDDEN_NOTICE = 'Further errors from this connection are not reported.'
+    local REPORTS_PER_SCOPE = 10
+    local Class = {}
+
+    Class.__index = Class
+
+    local Scope = {}
+
+    function Scope.new(report, label)
+        local fields = {
+            closed = false,
+            label = label,
+            _report = report,
+            _tail = nil,
+            _reported = {},
+            _reports = 0,
+        }
+
+        return setmetatable(fields, Class)
+    end
+
+    local function fail(scope, failure)
+        if not failure then
+            return
+        end
+
+        local text = (scope.label and {
+            string.format('[%s] %s', tostring(scope.label), tostring(failure)),
+        } or {failure})[1]
+        local report = scope._report
+
+        if report then
+            pcall(report, text)
+        else
+            warn(text)
+        end
+    end
+    local function unlink(scope, entry)
+        if not entry.attached then
+            return
+        end
+
+        entry.attached = false
+
+        if entry.previous then
+            entry.previous.next = entry.next
+        end
+        if entry.next then
+            entry.next.previous = entry.previous
+        else
+            scope._tail = entry.previous
+        end
+
+        entry.previous = nil
+        entry.next = nil
+    end
+    local function dispose(scope, cleanup)
+        fail(scope, Failure.capture(cleanup))
+    end
+
+    function Class.add(self, cleanup)
+        if self.closed then
+            dispose(self, cleanup)
+
+            return function() end
+        end
+
+        local tail = self._tail
+        local entry = {
+            cleanup = cleanup,
+            previous = tail,
+            next = nil,
+            attached = true,
+        }
+
+        if tail then
+            tail.next = entry
+        end
+
+        self._tail = entry
+
+        return function()
+            unlink(self, entry)
+        end
+    end
+
+    local function release(object)
+        local kind = typeof(object)
+
+        if kind == 'Instance' then
+            object:Destroy()
+        elseif kind == 'RBXScriptConnection' then
+            object:Disconnect()
+        elseif kind == 'table' and type(object.Destroy) == 'function' then
+            object:Destroy()
+        else
+            object:Remove()
+        end
+    end
+
+    function Scope.own(scope, object)
+        scope:add(function()
+            release(object)
+        end)
+
+        return object
+    end
+    function Class.child(self, label)
+        local child = Scope.new(self._report, label or self.label)
+        local detach = self:add(function()
+            child:close()
+        end)
+
+        child:add(detach)
+
+        return child
+    end
+    function Class.detached(self, label)
+        return Scope.new(self._report, label or self.label)
+    end
+    function Class.report(self, failure)
+        local line = failure:match('^[^\n]*') or failure
+
+        if self._reported[line] or self._reports >= REPORTS_PER_SCOPE then
+            return
+        end
+
+        self._reported[line] = true
+        self._reports = self._reports + 1
+
+        fail(self, failure)
+    end
+    function Class.connect(self, signal, callback)
+        local reported = {}
+        local remaining = REPORTS_PER_CONNECTION
+        local connection = signal:Connect(function(...)
+            if self.closed then
+                return
+            end
+
+            local failure = Failure.capture(callback, ...)
+
+            if not failure or remaining == 0 then
+                return
+            end
+
+            local line = Failure.summary(failure)
+
+            if reported[line] then
+                return
+            end
+
+            reported[line] = true
+            remaining = remaining - 1
+
+            fail(self, (remaining == 0 and {
+                string.format('%s\n%s', tostring(failure), tostring(HIDDEN_NOTICE)),
+            } or {failure})[1])
+        end)
+
+        self:add(function()
+            connection:Disconnect()
+        end)
+
+        return connection
+    end
+
+    local function launch(self, callback, args, schedule)
+        local detach = function() end
+        local worker = coroutine.create(function()
+            if self.closed then
+                detach()
+
+                return
+            end
+
+            local failure = Failure.capture(callback, table.unpack(args, 1, args.n))
+
+            detach()
+            fail(self, failure)
+        end)
+
+        if self.closed then
+            return worker
+        end
+
+        detach = self:add(function()
+            if coroutine.status(worker) == 'suspended' then
+                task.cancel(worker)
+            end
+        end)
+
+        local failure = Failure.capture(schedule, worker)
+
+        if failure then
+            detach()
+            error(failure, 0)
+        end
+
+        return worker
+    end
+
+    function Class.spawn(self, callback, ...)
+        return launch(self, callback, table.pack(...), function(worker)
+            task.spawn(worker)
+        end)
+    end
+    function Class.defer(self, callback, ...)
+        return launch(self, callback, table.pack(...), function(worker)
+            task.defer(worker)
+        end)
+    end
+    function Class.delay(self, seconds, callback, ...)
+        assert(seconds >= 0 and seconds < math.huge, 'Delay must be finite and nonnegative')
+
+        return launch(self, callback, table.pack(...), function(worker)
+            task.delay(seconds, worker)
+        end)
+    end
+    function Class.close(self)
+        if self.closed then
+            return
+        end
+
+        self.closed = true
+
+        local entry = self._tail
+
+        while entry do
+            unlink(self, entry)
+            dispose(self, entry.cleanup)
+
+            entry = self._tail
+        end
+    end
+
+    return table.freeze(Scope)
+end)
+
+-- ============================================================
+-- k: Services
+-- ============================================================
+define('k', function()
+    local function protect(service)
+        if type(cloneref) ~= 'function' then
+            return service
+        end
+
+        local ok, clone = pcall(cloneref, service)
+
+        return (ok and typeof(clone) == 'Instance' and {clone} or {service})[1]
+    end
+
+    local cache = {}
+    local resolve = function(_, name)
+        local service = cache[name]
+
+        if not service then
+            service = protect(game:GetService(name))
+            cache[name] = service
+        end
+
+        return service
+    end
+    local Services = setmetatable({}, {__index = resolve})
+
+    return ((table.freeze(Services)))
+end)
+
+-- ============================================================
+-- j: GameCode
+-- ============================================================
+define('j', function()
+    local GameCode = {}
+    local requireFound = require
+
+    function GameCode.find(label, root, names)
+        local current = root
+
+        for _, name in names do
+            local found = current:FindFirstChild(name)
+
+            assert(found, string.format('%s %s is unavailable: %s is missing', tostring(label), tostring(table.concat(names, '.')), tostring(name)))
+
+            current = found
+        end
+
+        return current
+    end
+    function GameCode.load(label, root, names)
+        local module = GameCode.find(label, root, names)
+
+        assert(module:IsA('ModuleScript'), string.format('%s %s is not a module', tostring(label), tostring(table.concat(names, '.'))))
+
+        return requireFound(module)
+    end
+
+    return table.freeze(GameCode)
+end)
+
+-- ============================================================
+-- l: Modules
+-- ============================================================
+define('l', function()
+    local GameCode = __ANTIBRAIN_MODULES.j()
+    local Services = __ANTIBRAIN_MODULES.k()
+
+    local function find(root, names)
+        return GameCode.find('RIVALS', root, names)
+    end
+    local function load(root, names)
+        return GameCode.load('RIVALS', root, names)
+    end
+    local function player()
+        return assert(Services.Players.LocalPlayer, 'RIVALS LocalPlayer is unavailable')
+    end
+
+    local scripts = nil
+
+    local function playerScripts()
+        local held = scripts
+
+        if held then
+            return held
+        end
+
+        local found = find(player(), {
+            'PlayerScripts',
+        })
+
+        scripts = found
+
+        return found
+    end
+    local function client(names)
+        local path = table.clone(names)
+
+        table.insert(path, 1, 'Modules')
+
+        return load(playerScripts(), path)
+    end
+
+    local Modules = {}
+
+    Modules.player = player
+
+    function Modules.controller(name)
+        return load(playerScripts(), {
+            'Controllers',
+            name,
+        })
+    end
+
+    Modules.client = client
+
+    local function under(folder, names)
+        local path = table.clone(names)
+
+        table.insert(path, 1, folder)
+
+        return find(playerScripts(), path)
+    end
+
+    function Modules.interface(names)
+        return under('UserInterface', names)
+    end
+    function Modules.asset(names)
+        return under('Assets', names)
+    end
+    function Modules.shared(name)
+        return load(Services.ReplicatedStorage, {
+            'Modules',
+            name,
+        })
+    end
+    function Modules.remote(names)
+        local path = table.clone(names)
+
+        table.insert(path, 1, 'Remotes')
+
+        return find(Services.ReplicatedStorage, path)
+    end
+    function Modules.viewModels()
+        return Modules.asset({
+            'ViewModels',
+        })
+    end
+
+    return table.freeze(Modules)
+end)
+
+-- ============================================================
+-- m: Service
+-- ============================================================
+define('m', function()
+    local Failure = __ANTIBRAIN_MODULES.a()
+
+    __ANTIBRAIN_MODULES.g()
+    __ANTIBRAIN_MODULES.c()
+
+    local Service = {}
+
+    function Service.new(name, make)
+        return table.freeze({
+            name = name,
+            make = make,
+        })
+    end
+    function Service.use(run, services, service, ...)
+        assert(not run.closed, string.format('Cannot use %s from a closed scope', tostring(service.name)))
+
+        local entry = services[service]
+
+        assert(not entry or not entry.initializing, string.format('%s is still being made', tostring(service.name)))
+
+        if not entry then
+            local scope = run:detached(service.name)
+            local pending = {
+                value = nil,
+                scope = scope,
+                users = 0,
+                initializing = true,
+            }
+
+            services[service] = pending
+
+            local function discard()
+                if services[service] == pending then
+                    services[service] = nil
+                end
+
+                scope:close()
+            end
+
+            local detach = run:add(discard)
+            local ok, made = xpcall(service.make, Failure.traceback, scope, services, ...)
+
+            detach()
+
+            if not ok then
+                discard()
+                error(made, 0)
+            end
+            if run.closed or scope.closed then
+                discard()
+                error(string.format('%s was closed while it was being made', tostring(service.name)), 0)
+            end
+
+            pending.value, pending.initializing = made, false
+            entry = pending
+        end
+
+        local used = entry
+
+        used.users = used.users + 1
+
+        run:add(function()
+            used.users = used.users - 1
+
+            if used.users == 0 and services[service] == used then
+                services[service] = nil
+
+                used.scope:close()
+            end
+        end)
+
+        return used.value
+    end
+    function Service.value(name)
+        return table.freeze({
+            name = name,
+            _value = nil,
+        })
+    end
+
+    Service.get = function(services, value)
+        return services[value]
+    end
+
+    function Service.set(services, value, current)
+        services[value] = current
+    end
+
+    return table.freeze(Service)
+end)
+
+-- ============================================================
+-- n: RageReport
+-- ============================================================
+define('n', function()
+    local Service = __ANTIBRAIN_MODULES.m()
+    local REPORT = Service.value('ragebot report')
+    local RageReport = {}
+
+    RageReport.get = function(services)
+        return Service.get(services, REPORT)
+    end
+
+    function RageReport.set(services, report)
+        Service.set(services, REPORT, report)
+    end
+
+    return table.freeze(RageReport)
+end)
+
+-- ============================================================
+-- o: Fighter
+-- ============================================================
+define('o', function()
+    local Fighter = {}
+
+    Fighter.alive = function(fighter, player)
+        if type(fighter) ~= 'table' or type(fighter.Items) ~= 'table' or #fighter.Items == 0 then
+            return false
+        end
+
+        local character = player.Character
+        local humanoid = (character and {
+            (character:FindFirstChildOfClass('Humanoid')),
+        } or {nil})[1]
+
+        return humanoid ~= nil and humanoid.Health > 0
+    end
+    Fighter.invincible = function(fighter)
+        local entity = fighter.Entity
+
+        return type(entity) ~= 'table' or (entity._invincibility_visual and true or false)
+    end
+    Fighter.deflecting = function(fighter)
+        local item = fighter.EquippedItem
+
+        return type(item) == 'table' and item._deflect_hash and type(item._attack_cooldown) == 'number' and tick() < item._attack_cooldown
+    end
+
+    return table.freeze(Fighter)
+end)
+
+-- ============================================================
+-- q: Sight
+-- ============================================================
+define('q', function()
+    local Services = __ANTIBRAIN_MODULES.k()
+    local REACH = 9.5
+    local FLOOR_DEPTH = 5
+    local offsets = nil
+
+    local function around()
+        local cached = offsets
+
+        if cached then
+            return cached
+        end
+
+        local list = {}
+
+        for x = -1, 1 do
+            for y = -1, 1 do
+                for z = -1, 1 do
+                    if x ~= 0 or y ~= 0 or z ~= 0 then
+                        table.insert(list, Vector3.new(x, y, z).Unit * REACH)
+                    end
+                end
+            end
+        end
+
+        offsets = list
+
+        return list
+    end
+
+    local Sight = {}
+
+    function Sight.new()
+        return {
+            params = RaycastParams.new(),
+        }
+    end
+
+    Sight.ignore = function(sight, instances)
+        sight.params.FilterDescendantsInstances = instances
+    end
+    Sight.clear = function(sight, from, to)
+        local hit = Services.Workspace:Raycast(from, to - from, sight.params)
+
+        return hit == nil, hit
+    end
+
+    local fromAround = function(sight, origin, target)
+        for _, offset in around()do
+            local from = origin + offset
+
+            if Sight.clear(sight, from, target) then
+                return true, {origin = from}
+            end
+        end
+
+        return false, nil
+    end
+
+    Sight.manipulate = function(
+        sight,
+        origin,
+        target,
+        character,
+        melee
+    )
+        if melee then
+            return false, nil
+        end
+        if Sight.clear(sight, origin, target) then
+            return true, nil
+        end
+
+        local _, floor = Sight.clear(sight, origin, origin + Vector3.new(0, -FLOOR_DEPTH, 0))
+        local ground = (floor and {
+            floor.Instance,
+        } or {nil})[1]
+
+        if not floor or not ground or not ground:IsA('BasePart') then
+            return fromAround(sight, origin, target)
+        end
+
+        local depth = floor.Distance + math.min(ground.Size.Y * 0.99, REACH - floor.Distance)
+        local below = origin + Vector3.new(0, -depth, 0)
+
+        if Sight.clear(sight, below, target) then
+            return true, {origin = below}
+        end
+
+        local body = character:FindFirstChild('HitboxBody')
+
+        if not body or not body:IsA('BasePart') then
+            return fromAround(sight, origin, target)
+        end
+
+        local drop = Vector3.new(0, -body.Size.Y / 2.01, 0)
+
+        if not Sight.clear(sight, below, body.Position + drop) then
+            return fromAround(sight, origin, target)
+        end
+
+        return true, {
+            origin = below,
+            part = body,
+            hitOffset = drop,
+        }
+    end
+
+    return table.freeze(Sight)
+end)
+
+-- ============================================================
+-- D: Blink（kicia / solix 引擎的闪烁轨迹）
+-- ============================================================
+define('D', function()
+    local DEFAULTS = table.freeze({
+        flySpeed = 15000,
+        zigAmplitude = 400,
+        zigFrequency = 8,
+        cycle = 0.05,
+        flyTime = 0.025,
+        depth = 6,
+        boost = 100000,
+        boostEvery = 0.6,
+        spread = 30,
+    })
+    local MOST_FLYING = 0.95
+    local Blink = {}
+
+    Blink.DEFAULTS = DEFAULTS
+
+    function Blink.new()
+        return {
+            started = nil,
+            fly = {
+                x = 0,
+                y = 0,
+                z = 0,
+            },
+            boostAt = 0,
+            cycle = nil,
+            stop = nil,
+            spot = nil,
+            from = nil,
+        }
+    end
+    function Blink.reset(blink)
+        blink.started, blink.cycle, blink.stop, blink.spot, blink.from = nil, nil, nil, nil, nil
+    end
+
+    local function pick(blink, spots, engine, random)
+        local index = math.clamp(math.floor(random() * #spots) + 1, 1, #spots)
+
+        if index == blink.spot and #spots > 1 then
+            index = index % #spots + 1
+        end
+
+        blink.spot = index
+
+        local spot = spots[index]
+        local angle = random() * math.pi * 2
+        local distance = math.sqrt(random()) * engine.spread
+
+        return {
+            x = spot.x + math.cos(angle) * distance,
+            y = spot.floor - engine.depth,
+            z = spot.z + math.sin(angle) * distance,
+            flying = false,
+        }
+    end
+
+    function Blink.pose(blink, now, delta, from, spots, random, engine)
+        if not blink.started then
+            blink.started = now
+            blink.from = {
+                x = from.x,
+                y = from.y,
+                z = from.z,
+            }
+            blink.fly = {
+                x = from.x,
+                y = from.y,
+                z = from.z,
+            }
+            blink.boostAt = now + engine.boostEvery
+        end
+
+        local started = blink.started or now
+        local home = blink.from or from
+        local fly = blink.fly
+
+        fly.y = fly.y + engine.flySpeed * delta
+
+        if now >= blink.boostAt then
+            fly.y = fly.y + engine.boost
+            blink.boostAt = now + engine.boostEvery
+        end
+
+        local length = math.max(engine.cycle, 0.005)
+        local elapsed = now - started
+        local cycle = math.floor(elapsed / length)
+        local phase = elapsed / length - cycle
+        local share = math.min(engine.flyTime / length, MOST_FLYING)
+
+        if phase < share or (spots and #spots == 0) then
+            return {
+                x = fly.x + math.cos(now * engine.zigFrequency) * engine.zigAmplitude,
+                y = fly.y,
+                z = fly.z,
+                flying = true,
+            }
+        end
+        if not spots then
+            return {
+                x = home.x,
+                y = home.y - engine.depth,
+                z = home.z,
+                flying = false,
+            }
+        end
+
+        local stop = blink.stop
+
+        if not stop or blink.cycle ~= cycle then
+            stop = pick(blink, spots, engine, random)
+            blink.stop, blink.cycle = stop, cycle
+        end
+
+        return stop
+    end
+
+    return table.freeze(Blink)
+end)
+
+-- ============================================================
+-- E: RenderStep
+-- ============================================================
+define('E', function()
+    local Failure = __ANTIBRAIN_MODULES.a()
+
+    __ANTIBRAIN_MODULES.c()
+
+    local Services = __ANTIBRAIN_MODULES.k()
+
+    local function bind(run, priority, callback)
+        if run.closed then
+            return
+        end
+
+        local runService = Services.RunService
+        local name = string.format('AntiBrain.%s', tostring(Services.HttpService:GenerateGUID(false)))
+
+        runService:BindToRenderStep(name, priority, function()
+            if run.closed then
+                return
+            end
+
+            local failure = Failure.capture(callback)
+
+            if failure then
+                run:report(failure)
+            end
+        end)
+        run:add(function()
+            runService:UnbindFromRenderStep(name)
+        end)
+    end
+
+    local RenderStep = {}
+
+    function RenderStep.afterCamera(run, callback)
+        bind(run, Enum.RenderPriority.Camera.Value + 1, callback)
+    end
+    function RenderStep.beforeCamera(run, callback)
+        bind(run, Enum.RenderPriority.Camera.Value - 1, callback)
+    end
+
+    return table.freeze(RenderStep)
+end)
+
+-- ============================================================
+-- F: Desync（Counter 通过 Desync.join 以 ORDER=1.5 接管根部位移）
+-- ============================================================
+define('F', function()
+    local Failure = __ANTIBRAIN_MODULES.a()
+    local Fighter = __ANTIBRAIN_MODULES.o()
+    local Modules = __ANTIBRAIN_MODULES.l()
+    local RenderStep = __ANTIBRAIN_MODULES.E()
+
+    __ANTIBRAIN_MODULES.c()
+
+    local Service = __ANTIBRAIN_MODULES.m()
+    local Services = __ANTIBRAIN_MODULES.k()
+    local ROOT_TIMEOUT = 10
+    local DESYNC = Service.new('desync', function(scope, services)
+        local player = Modules.player()
+        local fighters = Modules.controller('FighterController')
+        local index = ((assert(getrawmetatable(game), 'Instance metatable is unavailable'))).__index
+        local members = {}
+        local character = nil
+        local root = nil
+        local real = nil
+
+        local function track(model)
+            character, root, real = model, nil, nil
+
+            local part = model:WaitForChild('HumanoidRootPart', ROOT_TIMEOUT)
+
+            if character == model and part and part:IsA('BasePart') then
+                root = part
+            end
+        end
+
+        scope:connect(player.CharacterAdded, track)
+        scope:connect(player.CharacterRemoving, function(model)
+            if model == character then
+                character, root, real = nil, nil, nil
+            end
+        end)
+
+        if player.Character then
+            scope:spawn(track, player.Character)
+        end
+
+        RenderStep.beforeCamera(scope, function()
+            local part, cframe = root, real
+
+            if part and cframe then
+                part.CFrame = cframe
+            end
+        end)
+        scope:connect(Services.RunService.Heartbeat, function(
+            deltaTime
+        )
+            local part = root
+
+            if not part or not Fighter.alive(fighters.LocalFighter, player) then
+                real = nil
+
+                for _, member in members do
+                    if member.idle then
+                        local failure = Failure.capture(member.idle)
+
+                        if failure then
+                            scope:report(string.format('A member sitting out failed: %s', tostring(failure)))
+                        end
+                    end
+                end
+
+                return
+            end
+
+            local cframe = index(part, 'CFrame')
+
+            real = cframe
+
+            for _, member in members do
+                local ok, server = pcall(member.propose, cframe, part, deltaTime)
+
+                if not ok then
+                    part.CFrame = cframe
+
+                    scope:report(string.format('A desync member failed: %s', tostring(server)))
+                elseif server then
+                    part.CFrame = server
+
+                    return
+                else
+                    cframe = index(part, 'CFrame')
+                    real = cframe
+                end
+            end
+
+            real = nil
+        end)
+        scope:add(function()
+            local part, cframe = root, real
+
+            root, real = nil, nil
+
+            if part and cframe and part.Parent then
+                part.CFrame = cframe
+            end
+        end)
+
+        return {members = members}
+    end)
+    local Desync = {}
+
+    function Desync.join(run, services, order, propose, idle)
+        local desync = Service.use(run, services, DESYNC)
+        local member = {
+            order = order,
+            propose = propose,
+            idle = idle,
+        }
+
+        table.insert(desync.members, member)
+        table.sort(desync.members, function(a, b)
+            return a.order < b.order
+        end)
+        run:add(function()
+            local at = table.find(desync.members, member)
+
+            if at then
+                table.remove(desync.members, at)
+            end
+        end)
+    end
+
+    return table.freeze(Desync)
+end)
+
+-- ============================================================
+-- G: Shot
+-- ============================================================
+define('G', function()
+    __ANTIBRAIN_MODULES.q()
+
+    local CAMERA, MUZZLE, HIT_PART, HIT_OFFSET = '\0', '\1', '\2', '\3'
+    local PACKED = table.freeze({
+        '\0',
+        '\1',
+        '\2',
+        '\3',
+        '\4',
+        '\5',
+    })
+    local SCATTER = 0.1
+    local pack = function(frame)
+        local x, y, z = frame:ToOrientation()
+        local position = frame.Position
+        local values = {
+            position.X,
+            position.Y,
+            position.Z,
+            x,
+            y,
+            z,
+        }
+        local packed = {}
+
+        for index, key in PACKED do
+            packed[key] = values[index]
+        end
+
+        return packed
+    end
+    local unpackFrame = function(packed)
+        if type(packed) ~= 'table' then
+            return nil
+        end
+
+        local values = table.create(6)
+
+        for index, key in PACKED do
+            local value = packed[key]
+
+            if type(value) ~= 'number' then
+                return nil
+            end
+
+            values[index] = value
+        end
+
+        return CFrame.new(values[1], values[2], values[3]) * CFrame.fromOrientation(values[4], values[5], values[6])
+    end
+    local Shot = {}
+
+    Shot.pack = pack
+
+    function Shot.scatter()
+        return CFrame.new(math.random() * SCATTER, math.random() * SCATTER, math.random() * SCATTER)
+    end
+
+    Shot.aim = function(cameraData, part, manipulation)
+        if type(cameraData) ~= 'table' then
+            return
+        end
+
+        local camera, muzzle = unpackFrame(cameraData[CAMERA]), unpackFrame(cameraData[MUZZLE])
+
+        if not camera or not muzzle then
+            return
+        end
+
+        local offset = CFrame.new(Random.new():NextUnitVector() * SCATTER)
+
+        if manipulation then
+            camera = CFrame.new(manipulation.origin) * camera.Rotation
+            muzzle = CFrame.new(manipulation.origin) * muzzle.Rotation
+
+            if manipulation.hitOffset then
+                offset = CFrame.new(manipulation.hitOffset)
+            end
+        else
+            camera = CFrame.lookAt(camera.Position, part.Position)
+            muzzle = CFrame.lookAt(muzzle.Position, part.Position)
+        end
+
+        cameraData[CAMERA] = pack(camera)
+        cameraData[MUZZLE] = pack(muzzle)
+        cameraData[HIT_OFFSET] = pack(offset)
+        cameraData[HIT_PART] = part
+    end
+
+    return table.freeze(Shot)
+end)
+
+-- ============================================================
+-- H: Swing
+-- ============================================================
+define('H', function()
+    local Shot = __ANTIBRAIN_MODULES.G()
+    local Swing = {}
+
+    function Swing.data(aim, part)
+        return {
+            ['\0'] = Shot.pack(aim),
+            ['\1'] = Shot.pack(aim + Vector3.one * 0.01),
+            ['\2'] = part,
+            ['\3'] = Shot.pack(Shot.scatter()),
+        }
+    end
+    function Swing.animation(item, heavy)
+        local kind = heavy and 'HeavyAttack' or 'Attack'
+        local count = #item.ViewModel:GetAnimationKeys(kind)
+
+        if count == 0 then
+            return nil
+        end
+        if heavy then
+            item._heavy_attack_num = (item._heavy_attack_num or 0) % count + 1
+
+            return string.format('%s%s', tostring(kind), tostring(item._heavy_attack_num))
+        end
+
+        item._attack_num = (item._attack_num or 0) % count + 1
+
+        return string.format('%s%s', tostring(kind), tostring(item._attack_num))
+    end
+    function Swing.send(use, enums, item, aim, part, heavy)
+        local animation = Swing.animation(item, heavy)
+
+        if not animation then
+            return false
+        end
+
+        use(item:Get('ObjectID'), enums:ToEnum(heavy and 'StartAiming' or 'StartShooting'), {
+            ['\1'] = Swing.data(aim, part),
+            ['\2'] = enums:ToEnum(animation),
+        }, nil)
+
+        return true
+    end
+
+    return table.freeze(Swing)
+end)
+
+-- ============================================================
+-- I: Ragers
+-- ============================================================
+define('I', function()
+    local SPEED = 400
+    local JUMP_DISTANCE = 20
+    local HOVER_HEIGHT = 12
+    local HOVER_DRIFT = 0.2
+    local HOVER_TIME = 0.5
+    local THRESHOLD = 4
+    local WINDOW = 3
+    local MEMORY = 15
+    local Ragers = {}
+
+    Ragers.WINDOW = WINDOW
+    Ragers.MEMORY = MEMORY
+
+    function Ragers.new()
+        return {
+            seen = {},
+            signs = {},
+            flagged = {},
+        }
+    end
+
+    local function sign(ragers, player, now, points)
+        local signs = ragers.signs[player]
+
+        if not signs then
+            signs = {}
+            ragers.signs[player] = signs
+        end
+
+        table.insert(signs, {
+            at = now,
+            points = points,
+        })
+
+        while signs[1] and now - signs[1].at > WINDOW do
+            table.remove(signs, 1)
+        end
+
+        local total = 0
+
+        for _, entry in signs do
+            total = total + entry.points
+        end
+
+        if total >= THRESHOLD then
+            ragers.flagged[player] = now
+        end
+    end
+
+    function Ragers.observe(ragers, player, sample)
+        local now = sample.now
+        local last = ragers.seen[player]
+        local seen = {
+            x = sample.x,
+            y = sample.y,
+            z = sample.z,
+            at = now,
+            still = nil,
+        }
+
+        ragers.seen[player] = seen
+
+        if sample.grace then
+            return
+        end
+        if sample.outside then
+            sign(ragers, player, now, THRESHOLD)
+        end
+        if not last or now <= last.at then
+            return
+        end
+
+        local dx, dy, dz = sample.x - last.x, sample.y - last.y, sample.z - last.z
+        local distance = math.sqrt(dx * dx + dy * dy + dz * dz)
+
+        if distance >= JUMP_DISTANCE and distance / (now - last.at) > SPEED then
+            sign(ragers, player, now, sample.nearMe and 2 or 1)
+
+            return
+        end
+
+        local height = sample.height
+
+        if height and height >= HOVER_HEIGHT and math.abs(dy) <= HOVER_DRIFT then
+            local since = last.still or last.at
+
+            if now - since >= HOVER_TIME then
+                sign(ragers, player, now, 1)
+
+                seen.still = now
+            else
+                seen.still = since
+            end
+        end
+    end
+    function Ragers.is(ragers, player, now)
+        local at = ragers.flagged[player]
+
+        return at ~= nil and now - at <= MEMORY
+    end
+    function Ragers.respawned(ragers, player)
+        ragers.seen[player] = nil
+    end
+
+    return table.freeze(Ragers)
+end)
+
+-- ============================================================
+-- J: Watch
+-- ============================================================
+define('J', function()
+    local Ragers = __ANTIBRAIN_MODULES.I()
+    local Services = __ANTIBRAIN_MODULES.k()
+    local OUTSIDE, NEAR, GRACE, GROUND = 100, 8, 1.5, 200
+    local VOID = 1000000
+    local RUNNING = 200
+    local Watch = {}
+
+    function Watch.new()
+        local ground = RaycastParams.new()
+
+        ground.FilterType = Enum.RaycastFilterType.Exclude
+
+        return {
+            ragers = Ragers.new(),
+            ground = ground,
+            box = nil,
+            spawned = {},
+            last = {},
+        }
+    end
+
+    local function barriers(watch, duel)
+        local map = (type(duel.Map) == 'table' and {
+            duel.Map.Model,
+        } or {nil})[1]
+        local folder = (typeof(map) == 'Instance' and {
+            (map:FindFirstChild('Barriers')),
+        } or {nil})[1]
+
+        if not folder then
+            return nil, nil
+        end
+
+        local held = watch.box
+
+        if held and held.map == map then
+            return held.low, held.high
+        end
+
+        local low, high = Vector3.one * math.huge, -Vector3.one * math.huge
+
+        for _, part in folder:GetChildren()do
+            if part:IsA('BasePart') then
+                local half = part.Size / 2
+
+                low = low:Min(part.Position - half)
+                high = high:Max(part.Position + half)
+            end
+        end
+
+        if low.X > high.X then
+            return nil, nil
+        end
+
+        watch.box = {
+            map = map,
+            low = low,
+            high = high,
+        }
+
+        return low, high
+    end
+
+    function Watch.update(watch, me, duel, mine)
+        local list = {}
+        local duelers = (type(duel) == 'table' and {
+            duel._duelers_by_player,
+        } or {nil})[1]
+
+        if type(duelers) ~= 'table' then
+            return list
+        end
+
+        local now = tick()
+        local started = type(duel.Data) == 'table' and duel.Data.Status == 'RoundStarted'
+        local low, high = barriers(watch, duel)
+        local characters = {}
+
+        for player in duelers do
+            if player.Character then
+                table.insert(characters, player.Character)
+            end
+        end
+
+        watch.ground.FilterDescendantsInstances = characters
+
+        for player, dueler in duelers do
+            local character = player.Character
+            local humanoid = (character and {
+                (character:FindFirstChildOfClass('Humanoid')),
+            } or {nil})[1]
+            local root = (character and {
+                (character:FindFirstChild('HumanoidRootPart')),
+            } or {nil})[1]
+
+            if player ~= me and character and type(dueler) == 'table' and humanoid and root and root:IsA('BasePart') then
+                local ally = dueler._is_ally == true
+                local position = root.Position
+                local health = humanoid.Health
+                local outside = position.Magnitude >= VOID
+
+                if low and high then
+                    outside = outside or (position - position:Max(low):Min(high)).Magnitude > OUTSIDE
+                end
+                if not ally and health > 0 then
+                    local held = watch.spawned[player]
+                    local life = (held and held.character == character and {held} or {nil})[1]
+
+                    if not life then
+                        life = {
+                            character = character,
+                            at = now,
+                        }
+                        watch.spawned[player] = life
+
+                        Ragers.respawned(watch.ragers, player)
+                    end
+
+                    local born = (life).at
+                    local hit = Services.Workspace:Raycast(position, Vector3.new(0, -GROUND, 0), watch.ground)
+
+                    Ragers.observe(watch.ragers, player, {
+                        x = position.X,
+                        y = position.Y,
+                        z = position.Z,
+                        now = now,
+                        outside = outside,
+                        nearMe = (position - mine).Magnitude <= NEAR,
+                        height = (hit and {
+                            (position.Y - hit.Position.Y),
+                        } or {GROUND})[1],
+                        grace = not started or now - born < GRACE,
+                    })
+                end
+
+                local seen = watch.last[player]
+                local velocity = root.AssemblyLinearVelocity
+
+                if seen and now - seen.at > 0.005 then
+                    local moved = (position - seen.position) / (now - seen.at)
+
+                    if moved.Magnitude <= RUNNING and moved.Magnitude > velocity.Magnitude then
+                        velocity = moved
+                    end
+                end
+                if not seen or now - seen.at > 0.005 then
+                    watch.last[player] = {
+                        position = position,
+                        at = now,
+                    }
+                end
+
+                local head = character:FindFirstChild('HitboxHead') or character:FindFirstChild('HitboxBody')
+
+                table.insert(list, {
+                    player = player,
+                    name = player.Name,
+                    character = character,
+                    root = root,
+                    part = (head and head:IsA('BasePart') and {head} or {root})[1],
+                    position = position,
+                    velocity = velocity,
+                    distance = (position - mine).Magnitude,
+                    health = health,
+                    ally = ally,
+                    rager = not ally and Ragers.is(watch.ragers, player, now),
+                    inside = not outside,
+                })
+            end
+        end
+
+        return list
+    end
+
+    return table.freeze(Watch)
+end)
+
+-- ============================================================
+-- K: CounterSystem（核心）
+-- ============================================================
+define('K', function()
+    local Blink = __ANTIBRAIN_MODULES.D()
+    local Desync = __ANTIBRAIN_MODULES.F()
+    local Fighter = __ANTIBRAIN_MODULES.o()
+    local Modules = __ANTIBRAIN_MODULES.l()
+
+    __ANTIBRAIN_MODULES.c()
+    __ANTIBRAIN_MODULES.m()
+
+    local Services = __ANTIBRAIN_MODULES.k()
+    local Shot = __ANTIBRAIN_MODULES.G()
+    local Swing = __ANTIBRAIN_MODULES.H()
+    local Watch = __ANTIBRAIN_MODULES.J()
+    local LIFT = 6000
+    local CEILING = 40000
+    local HOP_EVERY = 4
+    local HOP_MIN, HOP_MAX = 1000, 2000
+    local EYE = 1.75
+    local CAMERA = 1.8
+    local ORDER = 1.5
+    local NAMES = table.freeze({
+        ue = 'ue counter',
+        solix = 'solix counter',
+        kicia = 'kicia counter',
+    })
+
+    local function isMelee(item)
+        return type(item) == 'table' and type(item.Info) == 'table' and item.Info.Type == 'Melee'
+    end
+    local function short(height)
+        local size = math.abs(height)
+
+        if size >= 1e6 then
+            return string.format('%sM', tostring(math.floor(height / 1e5) / 10))
+        elseif size >= 1e4 then
+            return string.format('%sK', tostring(math.floor(height / 1e2) / 10))
+        end
+
+        return tostring(math.floor(height))
+    end
+    local function toSpawn()
+        local character = Modules.player().Character
+        local part = (character and {
+            (character:FindFirstChild('HumanoidRootPart')),
+        } or {nil})[1]
+
+        if not part or not part:IsA('BasePart') then
+            return
+        end
+
+        local duel = Modules.controller('SpectateController').CurrentDuelSubject
+        local map = (type(duel) == 'table' and type(duel.Map) == 'table' and {
+            duel.Map.Model,
+        } or {nil})[1]
+        local folder = (typeof(map) == 'Instance' and {
+            (map:FindFirstChild('Spawns')),
+        } or {nil})[1]
+
+        if not folder then
+            return
+        end
+
+        for _, spawn in folder:GetDescendants()do
+            if spawn:IsA('BasePart') then
+                part.AssemblyLinearVelocity = Vector3.zero
+                part.CFrame = CFrame.new(spawn.Position + Vector3.new(0, 3, 0))
+
+                return
+            end
+        end
+    end
+    local function resolve(run, services)
+        local me = Modules.player()
+        local fighters = Modules.controller('FighterController')
+        local spectate = Modules.controller('SpectateController')
+        local enums = Modules.shared('EnumLibrary')
+        local useItem = (Modules.remote({
+            'Replication',
+            'Fighter',
+            'UseItem',
+        }))
+        local random = Random.new()
+        local watch = Watch.new()
+        local taken = nil
+
+        local function send(...)
+            useItem:FireServer(...)
+        end
+        local function root()
+            local character = me.Character
+            local part = (character and {
+                (character:FindFirstChild('HumanoidRootPart')),
+            } or {nil})[1]
+
+            return (part and part:IsA('BasePart') and {part} or {nil})[1]
+        end
+
+        return {
+            now = tick,
+            fighter = function()
+                local fighter = fighters.LocalFighter
+
+                return (Fighter.alive(fighter, me) and {fighter} or {nil})[1]
+            end,
+            root = root,
+            opponents = function(part)
+                return (Watch.update(watch, me, spectate.CurrentDuelSubject, part.Position))
+            end,
+            height = function(part)
+                return part.Position.Y
+            end,
+            equip = function(fighter, item)
+                run:spawn(fighter.EquipItem, fighter, item.Data.ItemIndex)
+            end,
+            lift = function(part, anchor)
+                part.CFrame = CFrame.new(anchor.x, anchor.y + LIFT, anchor.z) * part.CFrame.Rotation
+            end,
+            hop = function(part)
+                local angle = random:NextNumber(0, math.pi * 2)
+                local distance = random:NextNumber(HOP_MIN, HOP_MAX)
+
+                part.CFrame = part.CFrame + Vector3.new(math.cos(angle) * distance, 0, math.sin(angle) * distance)
+            end,
+            rise = function(part, speed)
+                part.AssemblyLinearVelocity = Vector3.new(0, speed, 0)
+            end,
+            drop = function(part, opponent, lead)
+                local seen = opponent
+                local position = seen.position
+                local moving = seen.velocity * Vector3.new(1, 0, 1)
+                local at = position + ((moving.Magnitude > 1 and {
+                    (moving.Unit * lead),
+                } or {
+                    Vector3.zero,
+                })[1])
+
+                part.CFrame = CFrame.new(at) * part.CFrame.Rotation
+                part.AssemblyLinearVelocity = Vector3.zero
+            end,
+            rescue = function(anchor)
+                local part = root()
+
+                if part and anchor then
+                    part.AssemblyLinearVelocity = Vector3.zero
+                    part.CFrame = CFrame.new(anchor.x, anchor.y + 3, anchor.z)
+                else
+                    toSpawn()
+                end
+            end,
+            prepare = function()
+                taken = nil
+
+                local fighter = fighters.LocalFighter
+
+                if type(fighter) == 'table' then
+                    local ok, data = pcall(fighter.GetCameraData, fighter)
+
+                    taken = (ok and type(data) == 'table' and {
+                        (table.clone(data)),
+                    } or {nil})[1]
+                end
+            end,
+            replicate = function(part)
+                local setIdentity = setthreadidentity
+                local setHidden = sethiddenproperty
+
+                if type(setIdentity) == 'function' then
+                    setIdentity(8)
+                end
+                if type(setHidden) == 'function' then
+                    setHidden(part, 'PhysicsRepRootPart', Services.Workspace.Terrain)
+                end
+            end,
+            swing = function(item, part)
+                local own = root()
+
+                if not own then
+                    return
+                end
+
+                local data = taken
+
+                if data then
+                    local animation = Swing.animation(item, false)
+
+                    if animation then
+                        local sent = table.clone(data)
+
+                        sent['\0'] = Shot.pack(CFrame.new(own.Position + Vector3.new(0, CAMERA, 0)))
+
+                        send(item:Get('ObjectID'), enums:ToEnum('StartShooting'), {
+                            ['\1'] = sent,
+                            ['\2'] = enums:ToEnum(animation),
+                        }, nil)
+                    end
+
+                    return
+                end
+
+                local eye = own.Position + Vector3.new(0, EYE, 0)
+                local level = Vector3.new(part.Position.X, eye.Y, part.Position.Z)
+                local aim = ((level - eye).Magnitude > 0.01 and {
+                    (CFrame.lookAt(eye, level)),
+                } or {
+                    (CFrame.new(eye)),
+                })[1]
+
+                Swing.send(send, enums, item, aim, part, false)
+            end,
+            position = function(part)
+                local position = part.Position
+
+                return {
+                    x = position.X,
+                    y = position.Y,
+                    z = position.Z,
+                }
+            end,
+            spots = function()
+                local duel = spectate.CurrentDuelSubject
+                local map = (type(duel) == 'table' and type(duel.Map) == 'table' and {
+                    duel.Map.Model,
+                } or {nil})[1]
+                local folder = (typeof(map) == 'Instance' and {
+                    (map:FindFirstChild('Spawns')),
+                } or {nil})[1]
+                local spots = {}
+
+                if folder then
+                    for _, part in folder:GetDescendants()do
+                        if part:IsA('BasePart') then
+                            local position = part.Position
+
+                            table.insert(spots, {
+                                x = position.X,
+                                z = position.Z,
+                                floor = position.Y - part.Size.Y / 2,
+                            })
+                        end
+                    end
+                end
+
+                return spots
+            end,
+            place = function(part, pose)
+                local pitch = (pose.flying and {
+                    (-math.pi / 2),
+                } or {
+                    (math.pi / 2),
+                })[1]
+
+                part.CFrame = CFrame.new(pose.x, pose.y, pose.z) * CFrame.Angles(pitch, 0, 0)
+                part.AssemblyLinearVelocity = Vector3.zero
+            end,
+            random = function()
+                return random:NextNumber()
+            end,
+            heartbeat = Services.RunService.Heartbeat,
+            join = services and function(frame)
+                Desync.join(run, services, ORDER, function()
+                    frame()
+
+                    return nil
+                end, frame)
+            end or nil,
+        }
+    end
+
+    local Counter = {}
+
+    Counter.HOP_EVERY = HOP_EVERY
+    Counter.CEILING = CEILING
+    Counter.resolve = resolve
+
+    function Counter.new()
+        return {
+            life = false,
+            born = 0,
+            hopAt = 0,
+            equipAt = 0,
+            mode = nil,
+            last = nil,
+            blink = Blink.new(),
+            drop = nil,
+            nextDrop = 0,
+            anchor = nil,
+        }
+    end
+
+    local function over(counter, forget)
+        if forget then
+            counter.anchor = nil
+        end
+
+        counter.life = false
+        counter.last = nil
+        counter.drop = nil
+        counter.nextDrop = 0
+
+        Blink.reset(counter.blink)
+    end
+    local function allowed(opponent, settings)
+        return (not settings.enemiesOnly or not opponent.ally) and (not settings.aliveOnly or opponent.health > 0)
+    end
+    local function first(list, priority, random)
+        if #list == 0 then
+            return nil
+        elseif priority == 'random' then
+            return list[math.clamp(math.floor(random() * #list) + 1, 1, #list)]
+        end
+
+        local best = list[1]
+
+        for index = 2, #list do
+            local other = list[index]
+            local better = (priority == 'a to z' and {
+                (other.name < best.name),
+            } or {
+                (priority == 'z to a' and {
+                    (other.name > best.name),
+                } or {
+                    (other.health < best.health),
+                })[1],
+            })[1]
+
+            if better then
+                best = other
+            end
+        end
+
+        return best
+    end
+    local function choose(counter, opponents, settings, now, random)
+        local bots, legits = {}, {}
+
+        for _, opponent in opponents do
+            if opponent.health > 0 and opponent.inside and allowed(opponent, settings) then
+                table.insert((opponent.rager and {bots} or {legits})[1], opponent)
+            end
+        end
+
+        local priority = settings.legits.priority
+
+        if settings.bots.on and #bots > 0 then
+            return first(bots, priority, random), settings.bots
+        end
+
+        local legit = settings.legits
+
+        if legit.on and #legits > 0 and #legits <= legit.max and now - counter.born >= legit.delay then
+            return first(legits, priority, random), legit
+        end
+
+        return nil, nil
+    end
+
+    function Counter.step(counter, deps, settings)
+        if not settings.active then
+            if counter.life then
+                deps.rescue(counter.anchor)
+            end
+
+            over(counter, true)
+
+            return nil
+        end
+
+        local fighter = deps.fighter()
+        local root = (fighter and {
+            (deps.root()),
+        } or {nil})[1]
+
+        if not fighter or not root then
+            over(counter, true)
+
+            return 'counter: no character...'
+        end
+        if counter.mode ~= settings.mode then
+            if counter.life then
+                deps.rescue(counter.anchor)
+            end
+
+            over(counter, false)
+
+            counter.mode = settings.mode
+        end
+
+        local anchor = counter.anchor
+
+        if not anchor then
+            anchor = deps.position(root)
+            counter.anchor = anchor
+        end
+
+        local from = anchor
+        local opponents = deps.opponents(root)
+        local now = deps.now()
+        local item = fighter.EquippedItem
+        local holding = isMelee(item)
+
+        if settings.swapToMelee and not holding and now >= counter.equipAt then
+            for _, carried in fighter.Items do
+                if isMelee(carried) then
+                    deps.equip(fighter, carried)
+
+                    counter.equipAt = now + settings.swapEvery
+
+                    break
+                end
+            end
+        end
+
+        local delta = (counter.last and {
+            (now - counter.last),
+        } or {0})[1]
+
+        counter.last = now
+
+        if not counter.life then
+            counter.born = now
+
+            deps.prepare(root)
+        end
+
+        local name = NAMES[settings.mode] or settings.mode
+        local status
+        local target = nil
+        local fresh = false
+
+        if settings.mode == 'solix' or settings.mode == 'kicia' then
+            counter.life = true
+
+            local spots = (settings.mode == 'solix' and {
+                (deps.spots()),
+            } or {nil})[1]
+            local pose = Blink.pose(counter.blink, now, delta, from, spots, deps.random, settings.engine)
+
+            deps.place(root, pose)
+
+            status = string.format('%s: at %s...', tostring(name), tostring(short(pose.y)))
+        else
+            local drop = counter.drop
+
+            if drop and now >= drop.ends then
+                counter.drop, counter.nextDrop = nil, drop.ends + drop.gap
+                drop = nil
+
+                deps.lift(root, from)
+            end
+            if drop then
+                for _, opponent in opponents do
+                    if opponent.name == drop.name and opponent.health > 0 and opponent.inside and allowed(opponent, settings) then
+                        target = opponent
+                    end
+                end
+
+                if not target then
+                    counter.drop, counter.nextDrop = nil, now
+
+                    deps.lift(root, from)
+                end
+            elseif counter.life and now >= counter.nextDrop then
+                local chosen, group = choose(counter, opponents, settings, now, deps.random)
+
+                if chosen and group then
+                    target = chosen
+                    fresh = true
+                    counter.drop = {
+                        name = chosen.name,
+                        ends = now + group.stay,
+                        gap = group.gap,
+                        lead = group.lead,
+                    }
+                end
+            end
+
+            local dropping = counter.drop
+
+            if target and dropping then
+                deps.drop(root, target, dropping.lead)
+
+                if fresh then
+                    deps.replicate(root)
+                end
+
+                status = string.format('%s: dropping on %s...', tostring(name), tostring(target.name))
+            else
+                if not counter.life then
+                    counter.life = true
+                    counter.hopAt = now + HOP_EVERY
+
+                    deps.lift(root, from)
+                elseif deps.height(root) > CEILING then
+                    deps.lift(root, from)
+                elseif now >= counter.hopAt then
+                    counter.hopAt = now + HOP_EVERY
+
+                    deps.hop(root)
+                end
+
+                deps.rise(root, settings.voidSpeed)
+
+                status = string.format('%s: climbing...', tostring(name))
+            end
+        end
+        if holding and now >= (item._equip_cooldown or 0) then
+            local aim = target
+
+            if not aim then
+                for _, opponent in opponents do
+                    if allowed(opponent, settings) and (not aim or opponent.distance < aim.distance) then
+                        aim = opponent
+                    end
+                end
+            end
+            if aim then
+                deps.swing(item, aim.part)
+            end
+        end
+
+        return status
+    end
+    function Counter.loop(run, settings, deps, report)
+        local counter = Counter.new()
+        local frame = function()
+            local status = Counter.step(counter, deps, settings())
+
+            if report then
+                report(status)
+            end
+        end
+        local join = deps.join
+
+        if join then
+            join(frame)
+        else
+            run:connect(assert(deps.heartbeat, 'the counter needs a frame signal'), frame)
+        end
+    end
+
+    Counter.rescue = toSpawn
+
+    return table.freeze(Counter)
+end)
+
+-- ============================================================
+-- L: Counter（Feature.bind 用的启动包装）
+-- ============================================================
+define('L', function()
+    local Blink = __ANTIBRAIN_MODULES.D()
+    local CounterSystem = __ANTIBRAIN_MODULES.K()
+    local RageReport = __ANTIBRAIN_MODULES.n()
+
+    __ANTIBRAIN_MODULES.c()
+    __ANTIBRAIN_MODULES.m()
+
+    local Counter = {}
+
+    Counter.ENGINE = Blink.DEFAULTS
+    Counter.rescue = CounterSystem.rescue
+
+    function Counter.start(run, settings, services, dependencies)
+        local shown = false
+
+        run:add(function()
+            if shown then
+                RageReport.set(services, nil)
+            end
+        end)
+        CounterSystem.loop(run, settings, dependencies or CounterSystem.resolve(run, services), function(
+            status
+        )
+            if status ~= nil then
+                shown = true
+
+                RageReport.set(services, {
+                    status = status,
+                    target = nil,
+                })
+            elseif shown then
+                shown = false
+
+                RageReport.set(services, nil)
+            end
+        end)
+    end
+
+    return table.freeze(Counter)
+end)
+
+-- ============================================================
+-- M: CounterControls（原有的 counter 标签页控件）
+-- ============================================================
+define('M', function()
+    local Counter = __ANTIBRAIN_MODULES.L()
+
+    __ANTIBRAIN_MODULES.g()
+
+    local ENGINES = table.freeze({
+        ['ue counter'] = 'ue',
+        ['kicia counter'] = 'kicia',
+        ['solix counter'] = 'solix',
+    })
+    local CounterControls = {}
+
+    function CounterControls.build(box, ui)
+        local counter = box:toggle(ui.id('counter'), {
+            text = 'enabled',
+            default = false,
+            tooltip = 
+[[throws your character far out of the map and drops onto enemies for a split second at a time, swinging your melee. while it is on the ragebot rests; use it against ragebots]],
+        })
+        local key = counter:keybind(ui.id('counter-key'), {
+            text = 'counter',
+        })
+        local options = box:dependent(function()
+            return counter.value
+        end)
+        local engine = options:dropdown(ui.id('counter-engine'), {
+            text = 'engine',
+            values = {
+                'ue counter',
+                'kicia counter',
+                'solix counter',
+            },
+            default = 'ue counter',
+            tooltip = 
+[[ue climbs out of the map and drops onto enemies; kicia and solix blink between the sky and under your spawn]],
+        })
+        local drops = options:dependent(function()
+            return engine.value == 'ue counter'
+        end)
+        local attackBots = drops:toggle(ui.id('counter-bots'), {
+            text = 'attack ragebots',
+            default = true,
+            tooltip = 
+[[drops onto players using a ragebot when they come into the map]],
+        })
+        local attackLegits = drops:toggle(ui.id('counter-legits'), {
+            text = 'attack legits',
+            default = true,
+            tooltip = 
+[[also drops onto normal players, three seconds after you spawn, while only one is alive]],
+        })
+
+        box:button({
+            text = 'get me out of the void',
+            callback = Counter.rescue,
+            tooltip = 
+[[puts you back above your spawn, should you ever be left stuck far out of the map]],
+        })
+
+        local settings = {
+            active = false,
+            mode = 'ue',
+            enemiesOnly = true,
+            aliveOnly = true,
+            swapToMelee = true,
+            swapEvery = 0.3,
+            voidSpeed = 3000,
+            engine = Counter.ENGINE,
+            bots = {
+                on = true,
+                stay = 0.35,
+                gap = 0.5,
+                lead = 6,
+            },
+            legits = {
+                on = true,
+                stay = 0.35,
+                gap = 0.5,
+                lead = 6,
+                delay = 3,
+                max = 1,
+                priority = 'lowest health',
+            },
+        }
+
+        return {
+            counter = counter,
+            settings = function()
+                settings.active = key:active()
+                settings.mode = ENGINES[engine.value or 'ue counter'] or 'ue'
+                settings.bots.on, settings.legits.on = attackBots.value, attackLegits.value
+
+                return settings
+            end,
+        }
+    end
+
+    return table.freeze(CounterControls)
+end)
+
+-- ============================================================
+--  ArchUI：原脚本同款菜单（冷黑 / 白字 / 零圆角 / RobotoMono）
+--  - 原 Kit / Tab / Tabbox / Groupbox / Toggle / Keybind /
+--    Dropdown / Button 的精简复刻，只保留 counter 用到的控件
+-- ============================================================
+local Services = __ANTIBRAIN_MODULES.k()
+local Scope = __ANTIBRAIN_MODULES.c()
+local Failure = __ANTIBRAIN_MODULES.a()
+local Counter = __ANTIBRAIN_MODULES.L()
+local CounterControls = __ANTIBRAIN_MODULES.M()
+
+local ArchUI = {}
+
+do
+    local COLORS = {
+        font = Color3.fromRGB(255, 255, 255),
+        main = Color3.fromRGB(0x18, 0x18, 0x18),
+        accent = Color3.fromRGB(0x47, 0x77, 0xb6),
+        background = Color3.fromRGB(0x14, 0x14, 0x14),
+        outline = Color3.fromRGB(0x1f, 0x1f, 0x1f),
+        risk = Color3.fromRGB(0xff, 0x00, 0x00),
+    }
+    local BLACK = Color3.new(0, 0, 0)
+    local FONT = Enum.Font.RobotoMono
+    local C = {
+        popups = {},
+        dragging = false,
+        locked = false,
+        visible = false,
+        tooltipOwner = nil,
+        mobile = false,
+        scope = nil,
+        gui = nil,
+        inputService = nil,
+    }
+
+    local function tone(shade)
+        return COLORS[shade] or COLORS.font
+    end
+    local function darker(color)
+        local hue, saturation, value = color:ToHSV()
+
+        return Color3.fromHSV(hue, saturation, value / 1.5)
+    end
+
+    do
+        local hue, saturation, value = COLORS.accent:ToHSV()
+
+        COLORS.accentDark = Color3.fromHSV(hue, saturation, value / 1.5)
+    end
+    COLORS.black = BLACK
+
+    local function makeFrame(parent, spec)
+        local target = Instance.new('Frame')
+
+        target.Position = spec.position or UDim2.new()
+        target.Size = spec.size or UDim2.new()
+        target.ZIndex = spec.zIndex or 1
+        target.AnchorPoint = spec.anchor or Vector2.zero
+        target.Visible = spec.visible ~= false
+        target.ClipsDescendants = spec.clips == true
+        target.Active = spec.active == true
+        target.LayoutOrder = spec.layoutOrder or 0
+        target.BackgroundTransparency = (spec.fill and {0} or {1})[1]
+        target.BorderSizePixel = (spec.border and {spec.borderSize or 1} or {0})[1]
+        target.BorderMode = (spec.inset and {Enum.BorderMode.Inset} or {Enum.BorderMode.Outline})[1]
+        target.BackgroundColor3 = (spec.fill and {tone(spec.fill)} or {BLACK})[1]
+        target.BorderColor3 = (spec.border and {tone(spec.border)} or {BLACK})[1]
+        target.Parent = parent
+
+        return target, function(nextFill, nextBorder)
+            if nextFill then
+                target.BackgroundTransparency = 0
+                target.BackgroundColor3 = tone(nextFill)
+            end
+            if nextBorder then
+                target.BorderColor3 = tone(nextBorder)
+            end
+        end
+    end
+
+    local function makeText(parent, spec)
+        local label = Instance.new('TextLabel')
+
+        label.BackgroundTransparency = 1
+        label.Font = FONT
+        label.Text = spec.text or ''
+        label.TextSize = spec.textSize or 16
+        label.Position = spec.position or UDim2.new()
+        label.Size = spec.size or UDim2.new()
+        label.ZIndex = spec.zIndex or 1
+        label.AnchorPoint = spec.anchor or Vector2.zero
+        label.Visible = spec.visible ~= false
+        label.TextXAlignment = spec.xAlignment or Enum.TextXAlignment.Center
+        label.TextYAlignment = spec.yAlignment or Enum.TextYAlignment.Center
+        label.TextWrapped = spec.wrapped == true
+        label.RichText = spec.rich == true
+
+        if spec.engineStroke then
+            label.TextStrokeTransparency = 0
+        else
+            local stroke = Instance.new('UIStroke')
+
+            stroke.Color = BLACK
+            stroke.Thickness = 1
+            stroke.LineJoinMode = Enum.LineJoinMode.Miter
+            stroke.Parent = label
+        end
+
+        label.TextColor3 = tone(spec.shade or 'font')
+        label.Parent = parent
+
+        return label, function(nextShade)
+            label.TextColor3 = tone(nextShade or 'font')
+        end
+    end
+
+    local function makeList(parent, padding, horizontal)
+        local layout = Instance.new('UIListLayout')
+
+        layout.Padding = UDim.new(0, padding or 0)
+        layout.FillDirection = (horizontal and {Enum.FillDirection.Horizontal} or {Enum.FillDirection.Vertical})[1]
+        layout.SortOrder = Enum.SortOrder.LayoutOrder
+        layout.Parent = parent
+
+        return layout
+    end
+
+    local function makeWell(parent, size, zIndex, fill)
+        local outer, restyleOuter = makeFrame(parent, {
+            size = size,
+            zIndex = zIndex,
+            fill = 'black',
+            border = 'black',
+        })
+        local inner, restyleInner = makeFrame(outer, {
+            size = UDim2.fromScale(1, 1),
+            zIndex = zIndex + 1,
+            fill = fill or 'main',
+            border = 'outline',
+            inset = true,
+        })
+
+        return outer, inner, restyleOuter, restyleInner
+    end
+
+    local function sheen(target)
+        local gradient = Instance.new('UIGradient')
+
+        gradient.Color = ColorSequence.new(Color3.new(1, 1, 1), Color3.fromRGB(212, 212, 212))
+        gradient.Rotation = 90
+        gradient.Parent = target
+    end
+
+    local function measureX(content, size)
+        return Services.TextService:GetTextSize(content, size, FONT, Vector2.new(1920, 1080)).X
+    end
+
+    local function pointerLocation()
+        local inset = Services.GuiService:GetGuiInset()
+
+        return Services.UserInputService:GetMouseLocation() - inset
+    end
+
+    local function pressed(input)
+        return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+    end
+    local function secondary(input)
+        return input.UserInputType == Enum.UserInputType.MouseButton2
+    end
+    local function keyOf(input)
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            local code = input.KeyCode
+
+            return (code == Enum.KeyCode.Escape or code == Enum.KeyCode.Backspace) and 'None' or code.Name
+        elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
+            return 'MB1'
+        elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
+            return 'MB2'
+        end
+
+        return nil
+    end
+
+    local function isOver(instance, point)
+        if not instance or not instance.Visible then
+            return false
+        end
+
+        local position, size = instance.AbsolutePosition, instance.AbsoluteSize
+
+        return point.X >= position.X and point.X <= position.X + size.X and point.Y >= position.Y and point.Y <= position.Y + size.Y
+    end
+    local function popupInside(popup, point)
+        return isOver(popup.frame, point) or (popup.anchor ~= nil and isOver(popup.anchor, point))
+    end
+    local function closePopup(popup)
+        local at = table.find(C.popups, popup)
+
+        if at then
+            table.remove(C.popups, at)
+        end
+        if popup.close then
+            local ok, failure = pcall(popup.close)
+
+            if not ok then
+                C.scope:report(tostring(failure))
+            end
+        end
+    end
+    local function closeAllPopups()
+        while #C.popups > 0 do
+            closePopup(C.popups[#C.popups])
+        end
+    end
+    local function showPopup(popup)
+        for _, other in table.clone(C.popups) do
+            if other.frame == popup.frame or (popup.group and other.group == popup.group) then
+                closePopup(other)
+            end
+        end
+
+        table.insert(C.popups, popup)
+    end
+    local function isOpen(frame)
+        for _, popup in ipairs(C.popups) do
+            if popup.frame == frame then
+                return true
+            end
+        end
+
+        return false
+    end
+    local function popupCovering(input)
+        local point = Vector2.new(input.Position.X, input.Position.Y)
+
+        for _, popup in ipairs(C.popups) do
+            if isOver(popup.frame, point) then
+                return true
+            end
+        end
+
+        return false
+    end
+    local function allowClick(input)
+        return pressed(input) and not C.dragging and not popupCovering(input)
+    end
+
+    local function initTooltip()
+        local frame = makeFrame(C.gui, {
+            size = UDim2.new(),
+            zIndex = 100,
+            fill = 'main',
+            border = 'outline',
+            visible = false,
+        })
+        local label = makeText(frame, {
+            text = '',
+            position = UDim2.fromOffset(3, 1),
+            size = UDim2.new(),
+            zIndex = 101,
+            textSize = 14,
+            xAlignment = Enum.TextXAlignment.Left,
+        })
+
+        C.tooltipFrame = frame
+        C.tooltipLabel = label
+        C.tooltipOwner = nil
+        C.inputService.InputChanged:Connect(function(input)
+            if C.tooltipOwner and input.UserInputType == Enum.UserInputType.MouseMovement then
+                frame.Position = UDim2.fromOffset(input.Position.X + 15, input.Position.Y + 12)
+            end
+        end)
+    end
+
+    local function attachTooltip(target, content)
+        target.MouseEnter:Connect(function()
+            local bounds = Services.TextService:GetTextSize(content, 14, FONT, Vector2.new(1920, 1080))
+            local at = pointerLocation()
+
+            C.tooltipOwner = target
+            C.tooltipLabel.Text = content
+            C.tooltipLabel.Size = UDim2.fromOffset(bounds.X, bounds.Y)
+            C.tooltipFrame.Size = UDim2.fromOffset(bounds.X + 5, bounds.Y + 4)
+            C.tooltipFrame.Position = UDim2.fromOffset(at.X + 15, at.Y + 12)
+            C.tooltipFrame.Visible = true
+        end)
+        target.MouseLeave:Connect(function()
+            if C.tooltipOwner == target then
+                C.tooltipOwner = nil
+                C.tooltipFrame.Visible = false
+            end
+        end)
+    end
+
+    local function newSignal()
+        local listeners = {}
+
+        return {
+            connect = function(_, callback)
+                table.insert(listeners, callback)
+
+                return function()
+                    local at = table.find(listeners, callback)
+
+                    if at then
+                        table.remove(listeners, at)
+                    end
+                end
+            end,
+            fire = function(_, ...)
+                for _, callback in table.clone(listeners) do
+                    local ok, failure = pcall(callback, ...)
+
+                    if not ok then
+                        C.scope:report(tostring(failure))
+                    end
+                end
+            end,
+        }
+    end
+
+    local function slotRow(slot, height)
+        slot.rows = slot.rows + 1
+
+        local row = Instance.new('Frame')
+
+        row.BackgroundTransparency = 1
+        row.BorderSizePixel = 0
+        row.Size = UDim2.new(1, 0, 0, height)
+        row.LayoutOrder = slot.rows
+        row.ZIndex = 1
+        row.Parent = slot.column
+
+        return row
+    end
+
+    local function makeModeMenu(anchorFrame, keybind)
+        local outerMenu = makeFrame(C.gui, {
+            size = UDim2.fromOffset(88, 20),
+            zIndex = 30,
+            fill = 'black',
+            border = 'black',
+            visible = false,
+            active = true,
+        })
+        local innerMenu = makeFrame(outerMenu, {
+            position = UDim2.fromOffset(1, 1),
+            size = UDim2.new(1, -2, 1, -2),
+            zIndex = 31,
+            fill = 'main',
+            border = 'outline',
+            inset = true,
+        })
+        local item = makeFrame(innerMenu, { size = UDim2.fromScale(1, 1), zIndex = 32, active = true })
+        local label, tint = makeText(item, {
+            text = 'Toggle',
+            position = UDim2.fromOffset(6, 0),
+            size = UDim2.new(1, -6, 1, 0),
+            zIndex = 33,
+            textSize = 14,
+            xAlignment = Enum.TextXAlignment.Left,
+        })
+
+        tint(keybind.mode == 'Toggle' and 'accent' or 'font')
+
+        local menu = {
+            frame = outerMenu,
+            anchor = anchorFrame,
+            close = function()
+                outerMenu.Visible = false
+            end,
+        }
+
+        item.InputBegan:Connect(function(input)
+            if pressed(input) then
+                keybind:set(keybind.key, 'Toggle')
+                tint('accent')
+                closePopup(menu)
+            end
+        end)
+
+        return function()
+            outerMenu.Position = UDim2.fromOffset(anchorFrame.AbsolutePosition.X, anchorFrame.AbsolutePosition.Y + anchorFrame.AbsoluteSize.Y + 1)
+            outerMenu.Visible = true
+            showPopup(menu)
+        end
+    end
+
+    local function makeKeybind(host, id, info)
+        local changedKey = newSignal()
+        local boxOuter, boxInner = makeWell(host.label, UDim2.fromOffset(28, 15), 6, 'background')
+
+        boxOuter.Visible = not C.mobile
+        boxOuter.Active = true
+
+        local display = makeText(boxInner, {
+            text = '',
+            size = UDim2.fromScale(1, 1),
+            zIndex = 8,
+            textSize = 13,
+            wrapped = true,
+        })
+        local picking = false
+        local binding = nil
+        local toggled = host.enabled()
+        local keybind
+
+        local function shown(key)
+            return key == 'None' and '...' or key
+        end
+
+        keybind = {
+            id = id,
+            text = info.text or '',
+            key = info.default or 'None',
+            mode = 'Toggle',
+            active = function(self)
+                if not host.enabled() then
+                    return false
+                elseif self.key == 'None' then
+                    return true
+                end
+
+                return toggled
+            end,
+            set = function(self, key, mode)
+                local keyChanged = key ~= self.key
+
+                self.key = key
+
+                if mode then
+                    self.mode = mode
+                end
+
+                display.Text = shown(key)
+
+                if keyChanged then
+                    changedKey:fire(key)
+                end
+            end,
+            onChanged = function(_, callback)
+                return changedKey:connect(callback)
+            end,
+        }
+
+        display.Text = shown(keybind.key)
+        local showMenu = makeModeMenu(boxOuter, keybind)
+
+        local function pickKey()
+            picking = true
+            display.Text = ''
+
+            local waiting = true
+            local dots = 0
+
+            task.spawn(function()
+                while waiting do
+                    dots = dots % 3 + 1
+                    display.Text = ('.'):rep(dots)
+                    task.wait(0.4)
+                end
+            end)
+            task.delay(0.2, function()
+                if not waiting then
+                    return
+                end
+
+                local connection
+
+                connection = C.inputService.InputBegan:Connect(function(input)
+                    local key = keyOf(input)
+
+                    if not key then
+                        return
+                    end
+
+                    waiting = false
+                    picking = false
+                    if connection then
+                        connection:Disconnect()
+                    end
+
+                    binding = input
+
+                    keybind:set(key)
+                    task.defer(function()
+                        if binding == input then
+                            binding = nil
+                        end
+                    end)
+                end)
+            end)
+        end
+
+        boxOuter.InputBegan:Connect(function(input)
+            if picking then
+                return
+            end
+            if allowClick(input) then
+                pickKey()
+            elseif secondary(input) and not popupCovering(input) then
+                showMenu()
+            end
+        end)
+
+        C.inputService.InputBegan:Connect(function(input, processed)
+            if picking or processed or input == binding or keybind.mode ~= 'Toggle' then
+                return
+            end
+            if keybind.key ~= 'None' and keyOf(input) == keybind.key then
+                toggled = not toggled
+                host.switch(toggled)
+            end
+        end)
+
+        return {
+            keybind = keybind,
+            hostChanged = function(enabled)
+                toggled = enabled
+            end,
+        }
+    end
+
+    local function makeToggle(slot, id, info)
+        local changedToggle = newSignal()
+        local row = slotRow(slot, 13 + 7)
+        local square, _, restyleSquare, restyleWell = makeWell(row, UDim2.fromOffset(13, 13), 5)
+        local label = makeText(row, {
+            text = info.text,
+            position = UDim2.fromOffset(19, 0),
+            size = UDim2.new(1, -25, 0, 13),
+            zIndex = 6,
+            textSize = 14,
+            xAlignment = Enum.TextXAlignment.Left,
+            shade = info.risky and 'risk' or 'font',
+        })
+        local addons = makeList(label, 4, true)
+
+        addons.HorizontalAlignment = Enum.HorizontalAlignment.Right
+
+        local region = makeFrame(square, {
+            size = UDim2.new(0, 170, 1, 0),
+            zIndex = 8,
+            active = true,
+        })
+
+        region.MouseEnter:Connect(function()
+            restyleSquare(nil, 'outline')
+        end)
+        region.MouseLeave:Connect(function()
+            restyleSquare(nil, 'black')
+        end)
+
+        if info.tooltip then
+            attachTooltip(region, info.tooltip)
+        end
+
+        local keybinds = {}
+        local toggle
+
+        local function display()
+            if toggle.value then
+                restyleWell('accent', 'accentDark')
+            else
+                restyleWell('main', 'outline')
+            end
+        end
+
+        toggle = {
+            id = id,
+            text = info.text,
+            value = info.default == true,
+            set = function(self, value)
+                if value == self.value then
+                    return
+                end
+
+                self.value = value
+
+                display()
+
+                for _, keybind in ipairs(keybinds) do
+                    keybind.hostChanged(value)
+                end
+
+                changedToggle:fire(value)
+                changed:fire()
+            end,
+            onChanged = function(_, callback)
+                return changedToggle:connect(callback)
+            end,
+            setVisible = function(_, visible)
+                row.Visible = visible
+            end,
+            keybind = function(self, keybindId, keybindInfo)
+                local attached = makeKeybind(self, keybindId, keybindInfo)
+
+                table.insert(keybinds, attached)
+
+                return attached.keybind
+            end,
+        }
+
+        display()
+
+        region.InputBegan:Connect(function(input)
+            if pressed(input) then
+                toggle:set(not toggle.value)
+            end
+        end)
+
+        return toggle
+    end
+
+    local function makeDropdown(slot, id, info)
+        local changedDropdown = newSignal()
+        local top = (info.text and {13} or {0})[1]
+        local row = slotRow(slot, top + 20 + 5)
+
+        if info.text then
+            makeText(row, {
+                text = info.text,
+                size = UDim2.new(1, 0, 0, 10),
+                zIndex = 5,
+                textSize = 14,
+                xAlignment = Enum.TextXAlignment.Left,
+                yAlignment = Enum.TextYAlignment.Bottom,
+            })
+        end
+
+        local outerBox, innerBox, restyleOuter = makeWell(row, UDim2.new(1, -4, 0, 20), 5)
+
+        outerBox.Position = UDim2.fromOffset(0, top)
+        outerBox.Active = true
+
+        sheen(innerBox)
+
+        local arrow = makeText(innerBox, {
+            text = '>',
+            anchor = Vector2.new(0, 0.5),
+            position = UDim2.new(1, -16, 0.5, 0),
+            size = UDim2.fromOffset(12, 12),
+            zIndex = 7,
+            textSize = 13,
+        })
+        local shownText = makeText(innerBox, {
+            text = '...',
+            position = UDim2.fromOffset(5, -1),
+            size = UDim2.new(1, -5, 1, 0),
+            zIndex = 7,
+            textSize = 14,
+            xAlignment = Enum.TextXAlignment.Left,
+            wrapped = true,
+        })
+
+        outerBox.MouseEnter:Connect(function()
+            restyleOuter(nil, 'outline')
+        end)
+        outerBox.MouseLeave:Connect(function()
+            restyleOuter(nil, 'black')
+        end)
+
+        if info.tooltip then
+            attachTooltip(outerBox, info.tooltip)
+        end
+
+        local listFrame = makeFrame(C.gui, {
+            size = UDim2.new(),
+            zIndex = 20,
+            fill = 'black',
+            border = 'black',
+            visible = false,
+            active = true,
+        })
+        local listWell = makeFrame(listFrame, {
+            size = UDim2.fromScale(1, 1),
+            zIndex = 21,
+            fill = 'main',
+            inset = true,
+        })
+        local scroller = Instance.new('ScrollingFrame')
+
+        scroller.BackgroundTransparency = 1
+        scroller.BorderSizePixel = 0
+        scroller.CanvasSize = UDim2.new()
+        scroller.Size = UDim2.fromScale(1, 1)
+        scroller.ZIndex = 21
+        scroller.TopImage = 'rbxasset://textures/ui/Scroll/scroll-middle.png'
+        scroller.BottomImage = 'rbxasset://textures/ui/Scroll/scroll-middle.png'
+        scroller.ScrollBarThickness = C.mobile and 15 or 3
+        scroller.ScrollBarImageColor3 = COLORS.accent
+        scroller.Parent = listWell
+
+        makeList(scroller)
+
+        local dropdown
+        local listPopup
+        local tints = {}
+
+        local function place()
+            listFrame.Position = UDim2.fromOffset(outerBox.AbsolutePosition.X, outerBox.AbsolutePosition.Y + 21)
+            listFrame.Size = UDim2.fromOffset(outerBox.AbsoluteSize.X + 0.5, math.min(#dropdown.values, 8) * 20 + 1)
+        end
+        local function redraw()
+            shownText.Text = dropdown.value or '...'
+
+            for value, tint in tints do
+                tint(dropdown.value == value and 'accent' or 'font')
+            end
+        end
+        local function rebuild()
+            table.clear(tints)
+
+            for _, child in ipairs(scroller:GetChildren()) do
+                if child:IsA('Frame') then
+                    child:Destroy()
+                end
+            end
+
+            for index, value in ipairs(dropdown.values) do
+                local item = makeFrame(scroller, {
+                    size = UDim2.new(1, -1, 0, 20),
+                    zIndex = 23,
+                    fill = 'main',
+                    border = 'outline',
+                    active = true,
+                    layoutOrder = index,
+                })
+
+                item.BorderMode = Enum.BorderMode.Middle
+
+                local label, tint = makeText(item, {
+                    text = value,
+                    position = UDim2.fromOffset(6, 0),
+                    size = UDim2.new(1, -6, 1, 0),
+                    zIndex = 25,
+                    textSize = 14,
+                    xAlignment = Enum.TextXAlignment.Left,
+                })
+
+                tints[value] = tint
+                item.MouseEnter:Connect(function()
+                    item.ZIndex = 24
+                end)
+                item.MouseLeave:Connect(function()
+                    item.ZIndex = 23
+                end)
+                label.InputBegan:Connect(function(input)
+                    if pressed(input) then
+                        dropdown:set(value)
+                        closePopup(listPopup)
+                    end
+                end)
+            end
+
+            scroller.CanvasSize = UDim2.fromOffset(0, #dropdown.values * 20 + 1)
+
+            place()
+            redraw()
+        end
+
+        listPopup = {
+            frame = listFrame,
+            anchor = outerBox,
+            close = function()
+                listFrame.Visible = false
+                arrow.Rotation = 0
+            end,
+        }
+
+        outerBox:GetPropertyChangedSignal('AbsolutePosition'):Connect(place)
+        outerBox.InputBegan:Connect(function(input)
+            if not allowClick(input) then
+                return
+            end
+            if isOpen(listFrame) then
+                closePopup(listPopup)
+
+                return
+            end
+
+            place()
+
+            listFrame.Visible = true
+            arrow.Rotation = 90
+            showPopup(listPopup)
+        end)
+
+        local starting = info.default
+
+        if starting ~= nil and not table.find(info.values, starting) then
+            starting = nil
+        end
+
+        dropdown = {
+            id = id,
+            value = starting,
+            values = table.clone(info.values),
+            set = function(self, value)
+                if value == self.value then
+                    return
+                end
+                if value ~= nil and not table.find(self.values, value) then
+                    return
+                end
+                if value == nil and not info.allowNull then
+                    return
+                end
+
+                self.value = value
+
+                redraw()
+                changedDropdown:fire(value)
+                changed:fire()
+            end,
+            onChanged = function(_, callback)
+                return changedDropdown:connect(callback)
+            end,
+            setVisible = function(_, visible)
+                row.Visible = visible
+            end,
+        }
+
+        rebuild()
+
+        return dropdown
+    end
+
+    local function makeButton(slot, info)
+        local row = slotRow(slot, 20 + 5)
+        local outerBox, innerBox, restyleOuter = makeWell(row, UDim2.new(1, -4, 0, 20), 5)
+
+        outerBox.Active = true
+
+        sheen(innerBox)
+
+        local label = makeText(innerBox, {
+            text = info.text,
+            size = UDim2.new(1, 0, 1, -1),
+            zIndex = 6,
+            textSize = 14,
+        })
+
+        outerBox.MouseEnter:Connect(function()
+            restyleOuter(nil, 'outline')
+        end)
+        outerBox.MouseLeave:Connect(function()
+            restyleOuter(nil, 'black')
+        end)
+
+        if info.tooltip then
+            attachTooltip(outerBox, info.tooltip)
+        end
+
+        local function run()
+            local ok, failure = pcall(info.callback)
+
+            if not ok then
+                C.scope:report(tostring(failure))
+            end
+        end
+
+        local button
+        local asking, asked = nil, 0
+
+        local function stopAsking()
+            asking = nil
+            label.Text = button.text
+            label.TextColor3 = COLORS.font
+        end
+
+        outerBox.InputBegan:Connect(function(input)
+            if not allowClick(input) then
+                return
+            end
+            if not info.doubleClick then
+                run()
+
+                return
+            end
+            if asking then
+                stopAsking()
+                run()
+
+                return
+            end
+
+            asked = asked + 1
+
+            local this = asked
+
+            asking = this
+            label.Text = 'Are you sure?'
+            label.TextColor3 = COLORS.risk
+            task.delay(0.5, function()
+                if asking == this then
+                    stopAsking()
+                end
+            end)
+        end)
+
+        button = {
+            text = info.text,
+            setText = function(self, value)
+                self.text = value
+
+                if not asking then
+                    label.Text = value
+                end
+            end,
+        }
+
+        return button
+    end
+
+    local function boxFrame(column, order)
+        local outer = makeFrame(column, {
+            size = UDim2.new(1, 0, 0, 24),
+            zIndex = 2,
+            fill = 'background',
+            border = 'outline',
+            inset = true,
+            layoutOrder = order,
+        })
+        local inner = makeFrame(outer, {
+            position = UDim2.fromOffset(1, 1),
+            size = UDim2.new(1, -2, 1, -2),
+            zIndex = 4,
+            fill = 'background',
+            border = 'black',
+        })
+
+        return outer, inner
+    end
+    local function boxColumn(inner, visible)
+        local column = Instance.new('Frame')
+
+        column.BackgroundTransparency = 1
+        column.BorderSizePixel = 0
+        column.Position = UDim2.fromOffset(4, 20)
+        column.Size = UDim2.new(1, -4, 1, -20)
+        column.ZIndex = 1
+        column.Visible = visible
+        column.Parent = inner
+
+        local layout = makeList(column)
+        local gap = Instance.new('Frame')
+
+        gap.BackgroundTransparency = 1
+        gap.Size = UDim2.new(1, 0, 0, 3)
+        gap.LayoutOrder = 0
+        gap.Parent = column
+
+        return column, layout
+    end
+    local function boxFit(outer, layout)
+        outer.Size = UDim2.new(1, 0, 0, layout.AbsoluteContentSize.Y + 24)
+    end
+
+    local function makeBox(slot)
+        local box = {}
+
+        function box:toggle(id, info)
+            return makeToggle(slot, id, info)
+        end
+        function box:dropdown(id, info)
+            return makeDropdown(slot, id, info)
+        end
+        function box:button(info)
+            return makeButton(slot, info)
+        end
+        function box:label(text, wrap)
+            local row = slotRow(slot, 15 + 5)
+            local line = makeText(row, {
+                text = text,
+                size = UDim2.new(1, -4, 0, 15),
+                zIndex = 5,
+                textSize = 14,
+                xAlignment = Enum.TextXAlignment.Left,
+                wrapped = wrap == true,
+                rich = true,
+            })
+
+            return line
+        end
+        function box:divider()
+            local row = slotRow(slot, 2 + 5 + 9)
+            local outer = makeWell(row, UDim2.new(1, -4, 0, 5), 5)
+
+            outer.Position = UDim2.fromOffset(0, 2)
+        end
+        function box:dependent(visible)
+            local row = slotRow(slot, 0)
+            local column = Instance.new('Frame')
+
+            column.BackgroundTransparency = 1
+            column.BorderSizePixel = 0
+            column.Size = UDim2.fromScale(1, 1)
+            column.Parent = row
+
+            local layout = makeList(column)
+
+            local function resize()
+                row.Size = UDim2.new(1, 0, 0, layout.AbsoluteContentSize.Y)
+            end
+
+            layout:GetPropertyChangedSignal('AbsoluteContentSize'):Connect(resize)
+            resize()
+
+            local function update()
+                row.Visible = visible() and true or false
+            end
+
+            changed:connect(update)
+            update()
+
+            return makeBox({ column = column, rows = 0 })
+        end
+
+        return box
+    end
+
+    local function makeTabbox(target, order)
+        local outer, inner = boxFrame(target, order)
+        local header = makeFrame(inner, {
+            size = UDim2.new(1, 0, 0, 18),
+            zIndex = 5,
+        })
+
+        makeList(header, 0, true)
+
+        local entries = {}
+        local chosen = nil
+
+        local function choose(entry)
+            chosen = entry
+
+            for _, each in ipairs(entries) do
+                local on = each == entry
+
+                each.column.Visible = on
+                each.accent.Visible = on
+                each.cover.Visible = on
+                each.face.Visible = not on
+
+                each.restyle(on and 'background' or 'main', nil)
+            end
+
+            boxFit(outer, entry.layout)
+        end
+
+        local tabbox = {}
+
+        function tabbox:tab(title)
+            local button, restyle = makeFrame(header, {
+                size = UDim2.fromScale(1, 1),
+                zIndex = 6,
+                fill = 'main',
+                border = 'black',
+                active = true,
+                layoutOrder = #entries + 1,
+            })
+            local face = makeFrame(button, {
+                size = UDim2.fromScale(1, 1),
+                zIndex = 7,
+                fill = 'main',
+                border = 'outline',
+                inset = true,
+            })
+
+            makeText(button, {
+                text = title,
+                size = UDim2.fromScale(1, 1),
+                zIndex = 7,
+                textSize = 14,
+            })
+
+            local accent = makeFrame(button, {
+                size = UDim2.new(1, 0, 0, 1),
+                zIndex = 8,
+                fill = 'accent',
+                visible = false,
+            })
+            local cover = makeFrame(button, {
+                position = UDim2.fromScale(0, 1),
+                size = UDim2.new(1, 0, 0, 1),
+                zIndex = 9,
+                fill = 'background',
+                visible = false,
+            })
+            local controls, layout = boxColumn(inner, false)
+            local entry = {
+                button = button,
+                restyle = restyle,
+                accent = accent,
+                cover = cover,
+                face = face,
+                column = controls,
+                layout = layout,
+            }
+
+            table.insert(entries, entry)
+            layout:GetPropertyChangedSignal('AbsoluteContentSize'):Connect(function()
+                if chosen == entry then
+                    boxFit(outer, layout)
+                end
+            end)
+
+            for _, each in ipairs(entries) do
+                each.button.Size = UDim2.fromScale(1 / #entries, 1)
+            end
+
+            button.InputBegan:Connect(function(input)
+                if pressed(input) then
+                    choose(entry)
+                end
+            end)
+
+            if #entries == 1 then
+                choose(entry)
+            end
+
+            return makeBox({ column = controls, rows = 0 })
+        end
+
+        return tabbox
+    end
+
+    local function makeGroupbox(target, order, title)
+        local outer, inner = boxFrame(target, order)
+
+        makeFrame(inner, {
+            size = UDim2.new(1, 0, 0, 2),
+            zIndex = 5,
+            fill = 'accent',
+        })
+        makeText(inner, {
+            text = title,
+            position = UDim2.fromOffset(4, 2),
+            size = UDim2.new(1, 0, 0, 18),
+            zIndex = 5,
+            textSize = 14,
+        })
+
+        local controls, layout = boxColumn(inner, true)
+
+        layout:GetPropertyChangedSignal('AbsoluteContentSize'):Connect(function()
+            boxFit(outer, layout)
+        end)
+        boxFit(outer, layout)
+
+        return makeBox({ column = controls, rows = 0 })
+    end
+
+    local function makeTab(pageFrame, name)
+        local function column()
+            local side = Instance.new('ScrollingFrame')
+
+            side.BackgroundTransparency = 1
+            side.BorderSizePixel = 0
+            side.CanvasSize = UDim2.new()
+            side.AutomaticCanvasSize = Enum.AutomaticSize.Y
+            side.TopImage = ''
+            side.BottomImage = ''
+            side.ScrollBarThickness = 0
+            side.ZIndex = 2
+            side.Parent = pageFrame
+
+            local layout = makeList(side, 8)
+
+            layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+            return side
+        end
+
+        local left, right = column(), column()
+        local orders = { Left = 0, Right = 0 }
+        local MARGIN = 7
+
+        left.Position = UDim2.fromOffset(MARGIN, MARGIN)
+        left.Size = UDim2.new(0.5, -10, 1, -MARGIN - MARGIN)
+        right.Position = UDim2.new(0.5, 5, 0, MARGIN)
+        right.Size = UDim2.new(0.5, -10, 1, -MARGIN - MARGIN)
+
+        local function place(side)
+            orders[side] = orders[side] + 1
+
+            return (side == 'Left' and {left} or {right})[1], orders[side]
+        end
+
+        local tab = { name = name }
+
+        function tab:tabbox(side)
+            local target, order = place(side)
+
+            return makeTabbox(target, order)
+        end
+        function tab:groupbox(side, title)
+            local target, order = place(side)
+
+            return makeGroupbox(target, order, title)
+        end
+
+        return tab
+    end
+
+    local function showToast(text, seconds)
+        if not C.gui or not C.gui.Parent then
+            return
+        end
+
+        local toast = makeFrame(C.gui, {
+            position = UDim2.new(0.5, -150, 0, 14),
+            size = UDim2.fromOffset(300, 26),
+            zIndex = 120,
+            fill = 'main',
+            border = 'outline',
+            active = false,
+        })
+
+        makeFrame(toast, {
+            position = UDim2.fromOffset(1, 1),
+            size = UDim2.new(1, -2, 1, -2),
+            zIndex = 121,
+            fill = 'main',
+            border = 'black',
+            inset = true,
+        })
+        makeText(toast, {
+            text = tostring(text),
+            size = UDim2.fromScale(1, 1),
+            zIndex = 122,
+            textSize = 14,
+        })
+        task.delay(seconds or 3, function()
+            if toast and toast.Parent then
+                toast:Destroy()
+            end
+        end)
+    end
+
+    function ArchUI.new(scope, config)
+        config = config or {}
+        C.scope = scope
+        C.popups = {}
+        C.dragging = false
+        C.locked = false
+        C.visible = false
+
+        local inputService = Services.UserInputService
+
+        C.inputService = inputService
+        do
+            local ok, platform = pcall(function()
+                return inputService:GetPlatform()
+            end)
+
+            C.mobile = ok and (platform == Enum.Platform.Android or platform == Enum.Platform.IOS) or false
+        end
+
+        local parent = nil
+
+        if type(gethui) == 'function' then
+            local ok, given = pcall(gethui)
+
+            if ok and typeof(given) == 'Instance' then
+                parent = given
+            end
+        end
+        if not parent then
+            local ok, core = pcall(function()
+                return Services.CoreGui
+            end)
+
+            if ok and typeof(core) == 'Instance' then
+                parent = core
+            end
+        end
+        if not parent then
+            parent = Services.Players.LocalPlayer:FindFirstChildOfClass('PlayerGui')
+        end
+
+        local backdropGui = Scope.own(scope, Instance.new('ScreenGui'))
+
+        backdropGui.Name = 'ArchCounterBackdrop'
+        backdropGui.DisplayOrder = 997
+        backdropGui.IgnoreGuiInset = true
+        backdropGui.ResetOnSpawn = false
+        backdropGui.ZIndexBehavior = Enum.ZIndexBehavior.Global
+        backdropGui.Parent = parent
+
+        local gui = Scope.own(scope, Instance.new('ScreenGui'))
+
+        gui.Name = 'ArchCounterUI'
+        gui.DisplayOrder = 999
+        gui.IgnoreGuiInset = false
+        gui.ResetOnSpawn = false
+        gui.ZIndexBehavior = Enum.ZIndexBehavior.Global
+        gui.Parent = parent
+
+        C.gui = gui
+
+        local backdrop = Instance.new('Frame')
+
+        backdrop.BackgroundColor3 = BLACK
+        backdrop.BackgroundTransparency = 0.7
+        backdrop.BorderSizePixel = 0
+        backdrop.Size = UDim2.fromScale(1, 1)
+        backdrop.ZIndex = 0
+        backdrop.Visible = false
+        backdrop.Parent = backdropGui
+
+        initTooltip()
+
+        local WIDTH, HEIGHT = 550, 650
+        local TITLE, TAB_GAP, TAB_PADDING = 25, 8, 12
+
+        local outer = makeFrame(gui, {
+            position = UDim2.new(0.5, -WIDTH / 2, 0.5, -HEIGHT / 2),
+            size = UDim2.fromOffset(WIDTH, HEIGHT),
+            zIndex = 1,
+            fill = 'black',
+            border = 'black',
+        })
+        local inner = makeFrame(outer, {
+            position = UDim2.fromOffset(1, 1),
+            size = UDim2.new(1, -2, 1, -2),
+            zIndex = 1,
+            fill = 'main',
+            border = 'outline',
+            inset = true,
+        })
+
+        makeText(inner, {
+            text = 'Arch Script Premium',
+            size = UDim2.new(1, 0, 0, TITLE),
+            zIndex = 1,
+            textSize = 18,
+            rich = true,
+        })
+        makeText(inner, {
+            text = 'RIVALS',
+            position = UDim2.fromOffset(-8, 0),
+            size = UDim2.new(1, 0, 0, TITLE),
+            zIndex = 1,
+            shade = 'accent',
+            xAlignment = Enum.TextXAlignment.Right,
+            rich = true,
+            engineStroke = true,
+        })
+
+        local section = makeFrame(inner, {
+            position = UDim2.fromOffset(8, TITLE),
+            size = UDim2.new(1, -16, 1, -33),
+            zIndex = 1,
+            fill = 'background',
+            border = 'outline',
+        })
+        local sectionInner = makeFrame(section, {
+            size = UDim2.fromScale(1, 1),
+            zIndex = 1,
+            fill = 'background',
+            border = 'black',
+            inset = true,
+        })
+        local tabBar = Instance.new('ScrollingFrame')
+
+        tabBar.BackgroundTransparency = 1
+        tabBar.BorderSizePixel = 0
+        tabBar.Position = UDim2.fromOffset(0, 4)
+        tabBar.Size = UDim2.new(1, -10, 0, 29)
+        tabBar.CanvasSize = UDim2.new()
+        tabBar.AutomaticCanvasSize = Enum.AutomaticSize.XY
+        tabBar.ScrollBarThickness = 0
+        tabBar.ScrollingDirection = Enum.ScrollingDirection.X
+        tabBar.ZIndex = 1
+        tabBar.Parent = sectionInner
+
+        local barPadding = Instance.new('UIPadding')
+
+        barPadding.PaddingTop = UDim.new(0, 1)
+        barPadding.Parent = tabBar
+
+        local barLayout = makeList(tabBar, TAB_GAP, true)
+
+        barLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+
+        for _, order in { -1, 9999999 } do
+            local spacer = Instance.new('Frame')
+
+            spacer.BackgroundTransparency = 1
+            spacer.Size = UDim2.new()
+            spacer.LayoutOrder = order
+            spacer.ZIndex = 1
+            spacer.Parent = tabBar
+        end
+
+        local pages = makeFrame(sectionInner, {
+            position = UDim2.fromOffset(8, 38),
+            size = UDim2.new(1, -16, 1, -47),
+            zIndex = 1,
+            fill = 'main',
+            border = 'outline',
+            borderSize = 2,
+        })
+        local pagesInner = makeFrame(pages, {
+            size = UDim2.fromScale(1, 1),
+            zIndex = 2,
+            fill = 'main',
+            border = 'black',
+        })
+
+        local entries = {}
+
+        local function chooseTab(entry)
+            for _, each in ipairs(entries) do
+                local on = each == entry
+
+                each.page.Visible = on
+                each.accent.Visible = on
+                each.restyle(on and 'main' or 'background', nil)
+                each.tint(on and 'font' or 'dim')
+                each.stroke.Color = on and BLACK or Color3.fromRGB(25, 25, 25)
+            end
+        end
+
+        local function windowTab(name)
+            local pageFrame = makeFrame(pagesInner, {
+                size = UDim2.fromScale(1, 1),
+                zIndex = 2,
+                visible = false,
+            })
+            local button, restyle = makeFrame(tabBar, {
+                size = UDim2.new(0, measureX(name, 16) + TAB_PADDING, 0.75, 0),
+                zIndex = 1,
+                fill = 'background',
+                border = 'outline',
+                borderSize = 2,
+                active = true,
+                layoutOrder = #entries + 1,
+            })
+            local edge = makeFrame(button, { size = UDim2.fromScale(1, 1), zIndex = 2 })
+            local stroke = Instance.new('UIStroke')
+
+            stroke.Color = Color3.fromRGB(25, 25, 25)
+            stroke.LineJoinMode = Enum.LineJoinMode.Miter
+            stroke.Parent = edge
+
+            local accent = makeFrame(button, {
+                size = UDim2.new(1, 0, 0, 1),
+                zIndex = 104,
+                fill = 'accent',
+                visible = false,
+            })
+            local label, tint = makeText(button, {
+                text = name,
+                size = UDim2.new(1, 0, 1, -1),
+                zIndex = 1,
+                shade = 'dim',
+            })
+            local entry = {
+                page = pageFrame,
+                restyle = restyle,
+                tint = tint,
+                accent = accent,
+                stroke = stroke,
+            }
+
+            table.insert(entries, entry)
+            button.InputBegan:Connect(function(input)
+                if pressed(input) then
+                    chooseTab(entry)
+                end
+            end)
+
+            if #entries == 1 then
+                chooseTab(entry)
+            end
+
+            return makeTab(pageFrame, name)
+        end
+
+        local dragStart, dragFrom = nil, nil
+        local titleDrag = makeFrame(inner, {
+            size = UDim2.new(1, 0, 0, TITLE),
+            zIndex = 2,
+            active = true,
+        })
+
+        titleDrag.InputBegan:Connect(function(input)
+            if C.locked or not pressed(input) then
+                return
+            end
+
+            C.dragging = true
+            dragStart = Vector2.new(input.Position.X, input.Position.Y)
+            dragFrom = outer.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    C.dragging = false
+                end
+            end)
+        end)
+        inputService.InputChanged:Connect(function(input)
+            if C.dragging and dragStart and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+
+                outer.Position = UDim2.new(dragFrom.X.Scale, dragFrom.X.Offset + delta.X, dragFrom.Y.Scale, dragFrom.Y.Offset + delta.Y)
+            end
+        end)
+
+        inputService.InputBegan:Connect(function(input)
+            if not (pressed(input) or secondary(input)) then
+                return
+            end
+
+            local point = Vector2.new(input.Position.X, input.Position.Y)
+
+            for _, popup in table.clone(C.popups) do
+                if not popupInside(popup, point) then
+                    closePopup(popup)
+                end
+            end
+        end)
+
+        local library = { visible = false }
+
+        local function setVisible(value)
+            if library.visible == value then
+                return
+            end
+
+            library.visible = value
+            outer.Visible = value
+            backdrop.Visible = value
+
+            if not value then
+                closeAllPopups()
+
+                if C.tooltipOwner then
+                    C.tooltipOwner = nil
+                    C.tooltipFrame.Visible = false
+                end
+            end
+        end
+
+        inputService.InputBegan:Connect(function(input, processed)
+            if input.UserInputType ~= Enum.UserInputType.Keyboard then
+                return
+            end
+            if input.KeyCode == Enum.KeyCode.RightControl or (input.KeyCode == Enum.KeyCode.Insert and not processed) then
+                setVisible(not library.visible)
+            end
+        end)
+
+        if C.mobile then
+            local function touchButton(text, top, action)
+                local spot = makeFrame(gui, {
+                    position = UDim2.fromScale(0.008, top),
+                    size = UDim2.fromOffset(77, 30),
+                    zIndex = 200,
+                    fill = 'black',
+                    border = 'black',
+                })
+
+                makeFrame(spot, {
+                    size = UDim2.fromScale(1, 1),
+                    zIndex = 201,
+                    fill = 'main',
+                    border = 'accent',
+                    inset = true,
+                })
+
+                local face = Instance.new('Frame')
+
+                face.BackgroundColor3 = Color3.new(1, 1, 1)
+                face.BorderSizePixel = 0
+                face.Position = UDim2.fromOffset(1, 1)
+                face.Size = UDim2.new(1, -2, 1, -2)
+                face.ZIndex = 202
+                face.Parent = spot
+
+                local gradient = Instance.new('UIGradient')
+
+                gradient.Rotation = -90
+                gradient.Color = ColorSequence.new(darker(COLORS.main), COLORS.main)
+                gradient.Parent = face
+
+                local button = Instance.new('TextButton')
+
+                button.AutoButtonColor = false
+                button.BackgroundTransparency = 1
+                button.Font = FONT
+                button.Text = text
+                button.TextSize = 14
+                button.TextColor3 = COLORS.font
+                button.TextStrokeTransparency = 0
+                button.TextXAlignment = Enum.TextXAlignment.Left
+                button.Position = UDim2.fromOffset(5, 0)
+                button.Size = UDim2.new(1, -4, 1, 0)
+                button.ZIndex = 203
+                button.Parent = face
+                button.MouseButton1Down:Connect(function()
+                    action(button)
+                end)
+            end
+
+            touchButton('Toggle UI', 0.018, function()
+                setVisible(not library.visible)
+            end)
+            touchButton('Lock UI', 0.075, function(button)
+                C.locked = not C.locked
+                button.Text = C.locked and 'Unlock UI' or 'Lock UI'
+            end)
+        end
+
+        local ui = {
+            mobile = C.mobile,
+            window = outer,
+            setVisible = setVisible,
+        }
+
+        function ui.id(name)
+            return name
+        end
+        function ui.tab(name)
+            return windowTab(name)
+        end
+        function ui.notify(message, seconds)
+            showToast(message, seconds)
+        end
+
+        setVisible(true)
+
+        return ui
+    end
+end
+
+-- ============================================================
+--  启动：窗口只保留 main → counter，且只挂 counter 功能
+-- ============================================================
+local services = {}
+local rootScope = Scope.new(function(text)
+    warn(text)
+end, 'arch-counter')
+
+local ui = ArchUI.new(rootScope)
+local mainTab = ui.tab('main')
+local rage = mainTab:tabbox('Right')
+local counterBox = rage:tab('counter')
+local counter = CounterControls.build(counterBox, ui)
+
+local function launchCounter(run)
+    Counter.start(run, counter.settings, services)
+end
+
+do
+    local current = nil
+    local running = false
+
+    local function stopCurrent()
+        local owner = current
+
+        current = nil
+
+        if owner then
+            owner:close()
+        end
+    end
+
+    local function begin(owner)
+        owner:spawn(function()
+            local startedAt = os.clock()
+            local waited, wait, told = 0, 0.25, false
+
+            while not owner.closed do
+                local attempt = owner:child('counter attempt')
+                local ok, failure = xpcall(launchCounter, Failure.traceback, attempt)
+
+                if owner.closed then
+                    return
+                end
+                if ok then
+                    if told then
+                        ui.notify('counter started')
+                    end
+
+                    return
+                end
+
+                attempt:close()
+
+                local line = Failure.summary(failure)
+
+                if os.clock() - startedAt >= 30 then
+                    owner:close()
+
+                    if current == owner then
+                        current = nil
+                        running = false
+
+                        counter.counter:set(false)
+                    end
+
+                    ui.notify('counter failed to start; see the console')
+                    warn('[counter] ' .. tostring(failure))
+
+                    return
+                end
+
+                task.wait(wait)
+
+                waited = waited + wait
+                wait = math.min(wait * 2, 2)
+
+                if not told and waited >= 8 then
+                    told = true
+
+                    ui.notify('counter is waiting for the game')
+                    warn('[counter] ' .. tostring(line))
+                end
+            end
+        end)
+    end
+
+    local function apply(enabled)
+        if enabled == running or rootScope.closed then
+            return
+        end
+
+        running = enabled
+
+        stopCurrent()
+
+        if not running or rootScope.closed or current then
+            return
+        end
+
+        local owner = rootScope:child(counter.counter.text or 'counter')
+
+        current = owner
+
+        begin(owner)
+    end
+
+    rootScope:add(counter.counter:onChanged(apply))
+    apply(counter.counter.value)
+end
